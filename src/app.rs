@@ -581,7 +581,7 @@ pub fn display_name(user: &twilight_model::user::User) -> &str {
 
 #[cfg(test)]
 pub(crate) async fn test_app() -> Arc<App> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let config = Config {
         discord_token: "test".into(),
         database_path: ":memory:".into(),

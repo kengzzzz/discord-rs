@@ -368,7 +368,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_webhook_waits_out_one_rate_limit_only() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let web = reqwest::Client::new();
         assert_eq!(request().method(), Method::Patch);
 

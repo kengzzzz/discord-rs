@@ -1026,7 +1026,9 @@ fn push_line(text: &mut String, part: &str) {
 }
 
 fn today() -> String {
-    jiff::Zoned::now().date().to_string()
+    jiff::ZonedDateTime::now()
+        .date()
+        .to_string()
 }
 
 pub async fn talk(

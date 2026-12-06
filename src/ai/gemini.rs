@@ -805,11 +805,11 @@ fn until_pacific_midnight_from(now: jiff::Timestamp) -> Duration {
         .get("America/Los_Angeles")
         .ok()
         .and_then(|tz| {
-            now.to_zoned(tz.clone())
+            now.to_zoned_datetime(tz.clone())
                 .date()
                 .tomorrow()
                 .ok()?
-                .to_zoned(tz)
+                .to_zoned_datetime(tz)
                 .ok()
         })
         .map_or_else(
@@ -1202,7 +1202,7 @@ mod tests {
 
     #[test]
     fn one_slow_request_does_not_park_a_model() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let gemini = Gemini::new(reqwest::Client::new(), None);
         assert_eq!(gemini.strike("m", 1), None);
         // The same request timing out again (a retry) is still one strike.
@@ -1252,7 +1252,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_successful_attempt_is_not_a_strike() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = answer_once(listener);
@@ -1277,7 +1277,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_large_body_is_sent_whole_from_a_buffer_the_attempt_keeps() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = answer_once(listener);
