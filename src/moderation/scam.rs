@@ -417,12 +417,26 @@ async fn scan_message(
                     _ => "error",
                 };
                 metrics::counter!("scam_scans_total", "result" => result).increment(1);
-                tracing::warn!(attachment = %attachment.id, user = message.author.id.get(), %error, "scam scan failed");
+                tracing::warn!(
+                    guild = guild.get(),
+                    channel = message.channel_id.get(),
+                    message_id = message.id.get(),
+                    attachment = %attachment.id,
+                    user = message.author.id.get(),
+                    error = %format_args!("{error:#}"),
+                    "scam scan failed"
+                );
                 continue;
             }
             Err(_) => {
                 metrics::counter!("scam_scans_total", "result" => "timeout").increment(1);
-                tracing::warn!(attachment = %attachment.id, "scam scan timed out");
+                tracing::warn!(
+                    guild = guild.get(),
+                    channel = message.channel_id.get(),
+                    message_id = message.id.get(),
+                    attachment = %attachment.id,
+                    "scam scan timed out"
+                );
                 continue;
             }
         };
@@ -435,6 +449,8 @@ async fn scan_message(
         if score.action == Action::Block {
             tracing::warn!(
                 guild = guild.get(),
+                channel = message.channel_id.get(),
+                message_id = message.id.get(),
                 user = message.author.id.get(),
                 risk = score.risk,
                 reasons = ?score.reasons,
@@ -443,6 +459,18 @@ async fn scan_message(
             block(app, guild, &message, &text, &score).await;
             return;
         }
+        // One line per image, so "scanned and allowed" can be told from "never scanned".
+        tracing::info!(
+            guild = guild.get(),
+            channel = message.channel_id.get(),
+            message_id = message.id.get(),
+            attachment = %attachment.id,
+            user = message.author.id.get(),
+            risk = score.risk,
+            result = label,
+            reasons = ?score.reasons,
+            "image scanned"
+        );
     }
     if !relayed {
         relay_later(app, message);
@@ -462,33 +490,38 @@ async fn scan(
     let config = &app.config.scam;
     // Counts only while the worker is this scan's; both reads share it.
     let mut budget = config.scan_timeout * 4 / 5;
-    let bytes = download(app, &attachment.url, attachment.size, config).await?;
-    let (text, partial) = match engine.ocr(&bytes, &mut budget).await {
-        Ok(read) => read,
-        // Discord's media proxy transcodes files our decoders refuse (e.g. arithmetic-coded
-        // JPEG), so scan the copy members see.
-        Err(error @ (WorkerError::Refused(_) | WorkerError::Crashed(_))) => {
-            drop(bytes);
-            if budget.is_zero() {
-                return Err(WorkerError::Late.into());
-            }
-            tracing::debug!(%error, attachment = %attachment.id, "scanning Discord's copy instead");
-            let mut url = reqwest::Url::parse(&attachment.proxy_url)?;
-            url.query_pairs_mut()
-                .append_pair("format", "webp");
-            let shown = download(app, url.as_str(), 0, config)
-                .await
-                .with_context(|| format!("{error}; Discord's copy"))?;
-            engine.ocr(&shown, &mut budget).await?
-        }
-        Err(error) => return Err(error.into()),
+    // Discord's media proxy transcodes files our decoders refuse (e.g. arithmetic-coded JPEG),
+    // and it is another host when a CDN download stalls, so scan the copy members see.
+    let failed: anyhow::Error = match download(app, &attachment.url, attachment.size, config).await
+    {
+        Ok(bytes) => match engine.ocr(&bytes, &mut budget).await {
+            Ok((text, partial)) => return Ok(scored(text, partial, config)),
+            Err(error @ (WorkerError::Refused(_) | WorkerError::Crashed(_))) => error.into(),
+            Err(error) => return Err(error.into()),
+        },
+        Err(error) => error,
     };
+    if budget.is_zero() {
+        return Err(WorkerError::Late.into());
+    }
+    tracing::debug!(error = %format_args!("{failed:#}"), attachment = %attachment.id, "scanning Discord's copy instead");
+    let mut url = reqwest::Url::parse(&attachment.proxy_url)?;
+    url.query_pairs_mut()
+        .append_pair("format", "webp");
+    let shown = download(app, url.as_str(), 0, config)
+        .await
+        .with_context(|| format!("{failed:#}; Discord's copy"))?;
+    let (text, partial) = engine.ocr(&shown, &mut budget).await?;
+    Ok(scored(text, partial, config))
+}
+
+fn scored(text: String, partial: bool, config: &ScamConfig) -> (String, scoring::Score, bool) {
     let score = scoring::score_text(
         &text,
         config.block_threshold,
         config.review_threshold,
     );
-    Ok((text, score, partial))
+    (text, score, partial)
 }
 
 async fn download(
@@ -589,7 +622,61 @@ async fn block(
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
     use super::*;
+
+    #[tokio::test]
+    async fn a_failed_download_scans_discords_copy() {
+        let app = crate::app::test_app().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let replies = [
+                "HTTP/1.1 200 OK\r\ncontent-length: 1000\r\nconnection: close\r\n\r\ncut short",
+                "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            ];
+            let mut paths = Vec::new();
+            for reply in replies {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap();
+                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                paths.push(
+                    request
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap()
+                        .to_owned(),
+                );
+                socket
+                    .write_all(reply.as_bytes())
+                    .await
+                    .unwrap();
+            }
+            paths
+        });
+        let attachment: Attachment = serde_json::from_value(serde_json::json!({
+            "id": "1", "filename": "a.jpg", "size": 1000,
+            "url": format!("{base}/original.jpg"), "proxy_url": format!("{base}/copy.jpg"),
+            "content_type": "image/jpeg", "width": 100, "height": 100
+        }))
+        .unwrap();
+        let worker = ImageWorker::new("test");
+        let error = scan(&app, &worker, &attachment)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("Discord's copy"),
+            "{error:#}"
+        );
+        assert_eq!(
+            server.await.unwrap(),
+            ["/original.jpg", "/copy.jpg?format=webp"]
+        );
+    }
 
     #[tokio::test]
     async fn all_lines_together_are_capped() {
