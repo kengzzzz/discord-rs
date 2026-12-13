@@ -133,6 +133,7 @@ pub async fn run(app: Arc<App>, mut shard: Shard) -> anyhow::Result<()> {
         let previous_voice = update_cache(&app, &mut event);
         match &mut event {
             Event::MessageCreate(message) => crate::discord::slim(&mut message.message, app.bot_id),
+            Event::MessageUpdate(update) => crate::discord::slim(&mut update.0, app.bot_id),
             Event::InteractionCreate(interaction) => crate::discord::slim_interaction(interaction),
             _ => {}
         }
@@ -159,6 +160,11 @@ pub async fn run(app: Arc<App>, mut shard: Shard) -> anyhow::Result<()> {
             if let Some(channel) = channel {
                 voice_log::on_member_leave(&app, member.guild_id, &member.user, channel);
             }
+            continue;
+        }
+        if let Event::MessageUpdate(update) = &event
+            && !moderation::wants_update(&app, &update.0)
+        {
             continue;
         }
         if !handled(&event) {
@@ -195,6 +201,7 @@ pub async fn run(app: Arc<App>, mut shard: Shard) -> anyhow::Result<()> {
         } else {
             let kib = match &event {
                 Event::MessageCreate(message) => backlog_kib(&message.message),
+                Event::MessageUpdate(update) => backlog_kib(&update.0),
                 _ => MIN_EVENT_KIB,
             };
             match Arc::clone(&app.event_backlog).try_acquire_many_owned(kib) {
@@ -414,6 +421,7 @@ async fn handle(app: Arc<App>, event: Event, previous_voice: Option<Id<ChannelMa
                 crate::ai::spawn_on_message(&app, &message);
             }
         }
+        Event::MessageUpdate(update) => moderation::on_update(&app, update.0).await,
         Event::MessageDelete(deleted) => {
             if let Some(guild) = deleted.guild_id {
                 onboarding::on_deleted(guild, &[deleted.id]);
@@ -497,6 +505,7 @@ fn handled(event: &Event) -> bool {
             | Event::Ready(_)
             | Event::GuildCreate(_)
             | Event::MessageCreate(_)
+            | Event::MessageUpdate(_)
             | Event::MessageDelete(_)
             | Event::MessageDeleteBulk(_)
             | Event::VoiceStateUpdate(_)
@@ -510,6 +519,7 @@ fn event_name(event: &Event) -> &'static str {
     match event {
         Event::InteractionCreate(_) => "interaction",
         Event::MessageCreate(_) => "message_create",
+        Event::MessageUpdate(_) => "message_update",
         Event::MessageDelete(_) | Event::MessageDeleteBulk(_) => "message_delete",
         Event::MemberAdd(_) => "member_add",
         Event::MemberRemove(_) => "member_remove",

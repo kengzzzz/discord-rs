@@ -106,18 +106,7 @@ pub async fn on_message(app: &Arc<App>, message: &Message) -> bool {
         if record.reason == Reason::Manual && Some(message.channel_id) == quarantine_channel {
             return true;
         }
-        let (app2, channel, id) = (Arc::clone(app), message.channel_id, message.id);
-        let _ = app.spawn_cleanup("quarantined_message", async move {
-            if let Err(error) = app2
-                .http
-                .delete_message(channel, id)
-                .await
-                && !errors::is(&error, errors::UNKNOWN_MESSAGE)
-            {
-                tracing::warn!(%error, "failed to delete message from quarantined member");
-            }
-            quarantine::remind(&app2, guild, user, &record).await;
-        });
+        delete_quarantined(app, guild, message, record);
         return true;
     }
     if config
@@ -197,10 +186,102 @@ pub async fn on_message(app: &Arc<App>, message: &Message) -> bool {
         app.moderation.scam.enqueue(
             Arc::clone(app),
             crate::discord::without_reply(message),
+            false,
         );
         return relay_held(app, guild, message);
     }
     false
+}
+
+/// Edits and Discord's own link previews arrive as updates; only new images in them matter.
+/// Called on the gateway loop, so it stays cheap.
+pub fn wants_update(app: &App, message: &Message) -> bool {
+    scam_target(app, message).is_some() && app.moderation.scam.has_unseen(message)
+}
+
+/// A member with an open case is caught by the scan, which deletes their message.
+pub async fn on_update(app: &Arc<App>, message: Message) {
+    let Some(guild) = scam_target(app, &message) else {
+        return;
+    };
+    let user = message.author.id;
+    match app
+        .db
+        .call(move |c| db::quarantine::get(c, guild, user))
+        .await
+    {
+        Ok(Some(record)) => {
+            // As in `on_message`, and without waiting for a scan the queue may drop.
+            if record.reason != Reason::Manual
+                || Some(message.channel_id)
+                    != app
+                        .guild(guild)
+                        .channel(ChannelKind::Quarantine)
+            {
+                delete_quarantined(app, guild, &message, record);
+            }
+            return;
+        }
+        Ok(None) => {}
+        Err(error) => tracing::error!(%error, "quarantine lookup failed"),
+    }
+    if let Some(fresh) = app.moderation.scam.unseen(message) {
+        app.moderation
+            .scam
+            .enqueue(Arc::clone(app), fresh, true);
+    }
+}
+
+fn delete_quarantined(
+    app: &Arc<App>,
+    guild: Id<GuildMarker>,
+    message: &Message,
+    record: db::quarantine::Record,
+) {
+    let (app2, channel, id, user) = (
+        Arc::clone(app),
+        message.channel_id,
+        message.id,
+        message.author.id,
+    );
+    let _ = app.spawn_cleanup("quarantined_message", async move {
+        if let Err(error) = app2
+            .http
+            .delete_message(channel, id)
+            .await
+            && !errors::is(&error, errors::UNKNOWN_MESSAGE)
+        {
+            tracing::warn!(%error, "failed to delete message from quarantined member");
+        }
+        quarantine::remind(&app2, guild, user, &record).await;
+    });
+}
+
+/// The gates `on_message` applies before a scan.
+fn scam_target(app: &App, message: &Message) -> Option<Id<GuildMarker>> {
+    let guild = message.guild_id?;
+    if message.author.bot
+        || message
+            .author
+            .system
+            .unwrap_or_default()
+        || !matches!(
+            message.kind,
+            MessageType::Regular | MessageType::Reply
+        )
+        || !app.moderation.scam.enabled()
+    {
+        return None;
+    }
+    let config = app.guild(guild);
+    (config.scam_detect
+        && config
+            .role_id(RoleKind::Quarantine)
+            .is_some()
+        && config
+            .channel(ChannelKind::Quarantine)
+            .is_some())
+    .then_some(guild)
 }
 
 fn relay_held(
@@ -281,6 +362,51 @@ mod tests {
     use twilight_model::gateway::{event::Event, payload::incoming::RoleCreate};
 
     use super::*;
+
+    #[tokio::test]
+    async fn only_new_images_in_a_members_update_are_wanted() {
+        let app = crate::app::test_app().await;
+        let guild = Id::new(30);
+        let update = |bot: bool| -> Message {
+            serde_json::from_value(serde_json::json!({
+                "id": "1000", "channel_id": "20", "guild_id": "30",
+                "author": {"id": "7", "username": "a", "discriminator": "0", "avatar": null, "bot": bot},
+                "content": "look", "timestamp": "2026-11-08T00:00:00+00:00", "edited_timestamp": null,
+                "tts": false, "mention_everyone": false, "mentions": [], "mention_roles": [],
+                "attachments": [], "pinned": false, "type": 0,
+                "embeds": [{"type": "", "thumbnail": {"url": "",
+                    "proxy_url": "https://images-ext-1.discordapp.net/external/p"}}]
+            }))
+            .unwrap()
+        };
+        assert!(!wants_update(&app, &update(false)));
+        app.guilds
+            .set_scam_detect(guild, true)
+            .await
+            .unwrap();
+        app.guilds
+            .set_role(
+                guild,
+                RoleKind::Quarantine,
+                crate::guild::RoleBinding { id: Id::new(5), self_assignable: false },
+            )
+            .await
+            .unwrap();
+        assert!(!wants_update(&app, &update(false)));
+        app.guilds
+            .set_channel(guild, ChannelKind::Quarantine, Id::new(6))
+            .await
+            .unwrap();
+        assert!(wants_update(&app, &update(false)));
+        assert!(!wants_update(&app, &update(true)));
+        assert!(
+            app.moderation
+                .scam
+                .unseen(update(false))
+                .is_some()
+        );
+        assert!(!wants_update(&app, &update(false)));
+    }
 
     #[tokio::test]
     async fn administrators_are_exempt_from_spam_checks() {

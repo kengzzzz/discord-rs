@@ -13,7 +13,7 @@ In the servers it is added to, the bot receives from Discord:
 - message content, attachments and links in channels the bot can see
 - voice channel joins, leaves and moves
 
-The bot checks messages and images for spam and scams in memory as they arrive. It saves nothing from a message unless it flags the message (see Quarantine cases below).
+The bot checks messages, images and link preview images for spam and scams in memory as they arrive and when they are edited. It gets preview images from Discord, not from the linked site. It saves nothing from a message unless it flags the message (see Quarantine cases below).
 
 ## What the bot stores
 
@@ -23,7 +23,7 @@ The bot checks messages and images for spam and scams in memory as they arrive. 
 | Quarantine cases: user ID, the member's roles, the reason, a short excerpt of the flagged message or image text, and the time | So staff can review the case and release the member | Until staff release the member. If staff kick the member, the bot keeps the case and quarantines them again if they rejoin. |
 | Your AI style, set with `/ai prompt set` | So the AI replies in that style | Until you run `/ai prompt clear` |
 | Your recent AI conversation, both your messages and the AI's replies | So the AI remembers context | The last 12 turns at most. The bot deletes them after 24 hours, or at once when you run `/ai clear`. |
-| Logs with user, channel and server IDs and errors | To fix bugs and stop abuse | A short time on our server |
+| Logs with user, channel, server and message IDs, image check results and errors | To fix bugs and stop abuse | A short time on our server |
 
 The bot does not store your other messages, voice audio, or data from servers it is not in.
 

@@ -13,7 +13,7 @@ use twilight_model::{
     application::interaction::modal::{ModalInteractionComponent, ModalInteractionData},
     channel::{
         Attachment, Message,
-        message::{Component, MessageFlags},
+        message::{Component, Embed, MessageFlags, embed::EmbedThumbnail},
     },
     id::{
         Id,
@@ -44,6 +44,112 @@ pub fn shown_attachments(message: &Message) -> &[Attachment] {
         .map_or(&[], |s| s.message.attachments.as_slice())
 }
 
+/// Most embeds Discord shows on a message.
+const MAX_PREVIEWS: usize = 10;
+/// A proxy URL carries the original one, which the poster controls.
+const MAX_PREVIEW_URL: usize = 2048;
+
+/// Image URLs of the link previews a member sees, a forward's included. All are Discord proxy URLs
+/// once `slim` has run.
+pub fn preview_images(message: &Message) -> impl Iterator<Item = &str> {
+    let embeds = if message.embeds.is_empty() {
+        message
+            .message_snapshots
+            .first()
+            .map_or(&[][..], |s| s.message.embeds.as_slice())
+    } else {
+        message.embeds.as_slice()
+    };
+    embeds
+        .iter()
+        .flat_map(|embed| {
+            [
+                embed
+                    .image
+                    .as_ref()
+                    .and_then(|i| i.proxy_url.as_deref()),
+                embed
+                    .thumbnail
+                    .as_ref()
+                    .and_then(|t| t.proxy_url.as_deref()),
+            ]
+        })
+        .flatten()
+}
+
+/// Discord's CDN and media proxies, the only hosts a scan downloads from.
+pub fn discord_media(url: &str) -> bool {
+    url.len() <= MAX_PREVIEW_URL
+        && reqwest::Url::parse(url).is_ok_and(|url| {
+            url.scheme() == "https"
+                && url.port().is_none()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.host_str().is_some_and(|host| {
+                    host == "cdn.discordapp.com" || host.ends_with(".discordapp.net")
+                })
+        })
+}
+
+pub fn preview_embed(proxy_url: String) -> Embed {
+    Embed {
+        author: None,
+        color: None,
+        description: None,
+        fields: Vec::new(),
+        flags: None,
+        footer: None,
+        image: None,
+        kind: String::new(),
+        provider: None,
+        thumbnail: Some(EmbedThumbnail {
+            height: None,
+            proxy_url: Some(proxy_url),
+            url: String::new(),
+            width: None,
+        }),
+        timestamp: None,
+        title: None,
+        url: None,
+        video: None,
+    }
+}
+
+/// Link previews show images too, so each becomes a bare embed with one image's Discord proxy URL
+/// for the scam scan. The original URL is the poster's server and is never fetched.
+fn keep_preview_images(embeds: &mut Vec<Embed>) {
+    let mut kept = Vec::new();
+    for embed in std::mem::take(embeds) {
+        // Tenor and Giphy GIFs, which members post all day.
+        if embed.kind == "gifv" {
+            continue;
+        }
+        let image = embed.image.and_then(|i| i.proxy_url);
+        let thumbnail = embed
+            .thumbnail
+            .and_then(|t| t.proxy_url);
+        for url in [image, thumbnail].into_iter().flatten() {
+            if kept.len() < MAX_PREVIEWS
+                && discord_media(&url)
+                && !kept
+                    .iter()
+                    .any(|e: &Embed| thumbnail_url(e) == Some(url.as_str()))
+            {
+                kept.push(preview_embed(url));
+            }
+        }
+    }
+    kept.shrink_to_fit();
+    *embeds = kept;
+}
+
+fn thumbnail_url(embed: &Embed) -> Option<&str> {
+    embed
+        .thumbnail
+        .as_ref()
+        .and_then(|t| t.proxy_url.as_deref())
+}
+
 /// Drops what no handler reads before a message is queued, since senders control its size.
 /// Buffers are released, not just emptied: the backlog charges what `approx_size` counts.
 pub fn slim(message: &mut Message, bot: Id<UserMarker>) {
@@ -56,7 +162,7 @@ pub fn slim(message: &mut Message, bot: Id<UserMarker>) {
         slim_quoted(referenced);
     }
     strip(message);
-    message.embeds = Vec::new();
+    keep_preview_images(&mut message.embeds);
     message.components = Vec::new();
 }
 
@@ -137,7 +243,7 @@ fn strip(message: &mut Message) {
         let fields = &mut snapshot.message;
         fields.mentions = Vec::new();
         fields.mention_roles = Vec::new();
-        fields.embeds = Vec::new();
+        keep_preview_images(&mut fields.embeds);
         fields.components = Vec::new();
         fields.sticker_items = Vec::new();
         fields
@@ -405,6 +511,69 @@ fn find_text<'a>(component: &'a ModalInteractionComponent, custom_id: &str) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slim_keeps_only_discord_proxied_preview_images() {
+        let proxy = |path: &str| format!("https://images-ext-1.discordapp.net/external/{path}");
+        let image = |path: &str, proxy_url: String| {
+            serde_json::json!({"type": "image", "url": format!("https://evil.example/{path}"),
+                "thumbnail": {"url": format!("https://evil.example/{path}"), "proxy_url": proxy_url}})
+        };
+        let mut embeds = vec![
+            image("a.png", proxy("a")),
+            serde_json::json!({"type": "article", "url": "https://evil.example/", "title": "t",
+                "description": "d", "provider": {"name": "p"},
+                "image": {"url": "https://evil.example/big.png", "proxy_url": proxy("big")},
+                "thumbnail": {"url": "https://evil.example/og.png", "proxy_url": proxy("og")}}),
+            serde_json::json!({"type": "gifv", "url": "https://tenor.com/x",
+                "thumbnail": {"url": "https://media.tenor.com/x.png", "proxy_url": proxy("gif")}}),
+            image("b.png", "https://evil.example/b.png".to_owned()),
+            image("c.png", proxy(&"c".repeat(MAX_PREVIEW_URL))),
+            image("a.png", proxy("a")),
+        ];
+        embeds.extend((0..20).map(|n| image("n.png", proxy(&format!("n{n}")))));
+        let mut message: Message = serde_json::from_value(serde_json::json!({
+            "id": "10", "channel_id": "20", "guild_id": "30",
+            "author": {"id": "40", "username": "a", "discriminator": "0", "avatar": null},
+            "content": "look", "timestamp": "2026-11-08T00:00:00+00:00",
+            "edited_timestamp": null, "tts": false, "mention_everyone": false,
+            "mentions": [], "mention_roles": [], "attachments": [], "embeds": embeds,
+            "pinned": false, "type": 0
+        }))
+        .unwrap();
+        slim(&mut message, Id::new(2));
+        let mut expected = vec![proxy("a"), proxy("big"), proxy("og")];
+        expected.extend((0..7).map(|n| proxy(&format!("n{n}"))));
+        assert_eq!(
+            preview_images(&message).collect::<Vec<_>>(),
+            expected
+        );
+        assert!(message.embeds.iter().all(|e| {
+            e.title.is_none() && e.description.is_none() && e.url.is_none() && e.provider.is_none()
+        }));
+    }
+
+    #[test]
+    fn only_discord_hosts_count_as_discord_media() {
+        for url in [
+            "https://cdn.discordapp.com/a.png",
+            "https://media.discordapp.net/a.png",
+            "https://images-ext-2.discordapp.net/external/x/https/evil.example/a.png",
+        ] {
+            assert!(discord_media(url), "{url}");
+        }
+        for url in [
+            "http://media.discordapp.net/a.png",
+            "https://media.discordapp.net:8443/a.png",
+            "https://user@media.discordapp.net/a.png",
+            "https://discordapp.net.evil.example/a.png",
+            "https://evil.example/media.discordapp.net/a.png",
+            "https://169.254.169.254/latest",
+            "not a url",
+        ] {
+            assert!(!discord_media(url), "{url}");
+        }
+    }
 
     #[test]
     fn a_forward_shows_its_snapshot_content_and_files() {

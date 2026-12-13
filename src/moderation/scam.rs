@@ -1,5 +1,6 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
+    hash::{BuildHasher as _, RandomState},
     sync::{Arc, Mutex},
     time::Instant,
 };
@@ -12,7 +13,7 @@ use twilight_model::{
     guild::Permissions,
     id::{
         Id,
-        marker::{GuildMarker, UserMarker},
+        marker::{GuildMarker, MessageMarker, UserMarker},
     },
 };
 
@@ -34,6 +35,77 @@ struct Job {
     app: Arc<App>,
     message: Message,
     enqueued: Instant,
+    /// From an update: it holds only the new media and never relays.
+    edited: bool,
+}
+
+/// What a scan reads: an upload, or a link preview's image through Discord's proxy.
+#[derive(Clone, Copy)]
+enum Media<'a> {
+    File(&'a Attachment),
+    Preview(&'a str),
+}
+
+impl std::fmt::Display for Media<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Media::File(attachment) => write!(f, "{}", attachment.id),
+            Media::Preview(_) => f.write_str("link preview"),
+        }
+    }
+}
+
+/// Every candidate; a job scans at most `max_images_per_message` of them.
+fn media<'a>(config: &ScamConfig, message: &'a Message) -> Vec<Media<'a>> {
+    let mut items: Vec<Media<'a>> = eligible(config, crate::discord::shown_attachments(message))
+        .into_iter()
+        .map(Media::File)
+        .collect();
+    for url in crate::discord::preview_images(message) {
+        if !items
+            .iter()
+            .any(|item| matches!(item, Media::Preview(seen) if *seen == url))
+        {
+            items.push(Media::Preview(url));
+        }
+    }
+    items
+}
+
+/// Media scanned lately, so repeated edits and Discord's preview updates aren't scanned again.
+/// Forgetting one only costs a rescan.
+const SEEN: usize = 8192;
+
+#[derive(Default)]
+struct Seen {
+    keys: HashSet<u64>,
+    order: VecDeque<u64>,
+}
+
+impl Seen {
+    fn insert(&mut self, key: u64) -> bool {
+        if !self.keys.insert(key) {
+            return false;
+        }
+        self.order.push_back(key);
+        if self.order.len() > SEEN
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.keys.remove(&oldest);
+        }
+        true
+    }
+
+    fn remove(&mut self, key: u64) {
+        if self.keys.remove(&key)
+            && let Some(at) = self
+                .order
+                .iter()
+                .position(|k| *k == key)
+        {
+            self.order.remove(at);
+        }
+    }
 }
 
 /// So one member can't fill the shared queue; the rest wait in their own line.
@@ -66,24 +138,41 @@ pub struct ScamQueue {
     rx: Mutex<Option<mpsc::Receiver<Job>>>,
     config: ScamConfig,
     pending: Mutex<Lines>,
+    seen: Mutex<Seen>,
+    hasher: RandomState,
+    web: reqwest::Client,
 }
 
 impl ScamQueue {
     pub fn new(config: &ScamConfig) -> anyhow::Result<Self> {
-        if !config.enabled {
-            return Ok(Self {
-                tx: None,
-                rx: Mutex::new(None),
-                config: config.clone(),
-                pending: Mutex::default(),
-            });
-        }
-        let (tx, rx) = mpsc::channel(config.queue_capacity);
+        let (tx, rx) = if config.enabled {
+            let (tx, rx) = mpsc::channel(config.queue_capacity);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
         Ok(Self {
-            tx: Some(tx),
-            rx: Mutex::new(Some(rx)),
+            tx,
+            rx: Mutex::new(rx),
             config: config.clone(),
             pending: Mutex::default(),
+            seen: Mutex::default(),
+            hasher: RandomState::new(),
+            web: reqwest::Client::builder()
+                .user_agent(crate::app::USER_AGENT)
+                .connect_timeout(std::time::Duration::from_secs(10))
+                // A link preview's proxy URL names a site the poster picked; never follow a hop
+                // off Discord to it or to something on our network.
+                .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                    if attempt.previous().len() > 5
+                        || !crate::discord::discord_media(attempt.url().as_str())
+                    {
+                        attempt.error("redirect away from Discord's media")
+                    } else {
+                        attempt.follow()
+                    }
+                }))
+                .build()?,
         })
     }
 
@@ -91,26 +180,111 @@ impl ScamQueue {
         self.tx.is_some()
     }
 
-    pub fn eligible<'a>(&self, message: &'a Message) -> Vec<&'a Attachment> {
-        eligible(
-            &self.config,
-            crate::discord::shown_attachments(message),
-        )
-    }
-
     pub fn should_scan(&self, app: &App, guild: Id<GuildMarker>, message: &Message) -> bool {
-        self.enabled() && app.guild(guild).scam_detect && !self.eligible(message).is_empty()
+        self.enabled() && app.guild(guild).scam_detect && !media(&self.config, message).is_empty()
     }
 
-    pub fn enqueue(&self, app: Arc<App>, message: Message) {
+    /// Only looks; `unseen` takes them.
+    pub fn has_unseen(&self, message: &Message) -> bool {
+        let seen = self.seen();
+        media(&self.config, message)
+            .into_iter()
+            .any(|item| {
+                !seen
+                    .keys
+                    .contains(&self.key(message.id, item))
+            })
+    }
+
+    /// The update cut down to media not scanned yet, now marked as scanned; None if there is none.
+    pub fn unseen(&self, mut message: Message) -> Option<Message> {
+        let mut files = Vec::new();
+        let mut previews = Vec::new();
+        {
+            let mut seen = self.seen();
+            for item in media(&self.config, &message) {
+                if files.len() + previews.len() == self.config.max_images_per_message {
+                    break;
+                }
+                if seen.insert(self.key(message.id, item)) {
+                    match item {
+                        Media::File(attachment) => files.push(attachment.id),
+                        Media::Preview(url) => previews.push(url.to_owned()),
+                    }
+                }
+            }
+        }
+        if files.is_empty() && previews.is_empty() {
+            return None;
+        }
+        // The scan reads what the copy shows.
+        let mut attachments = std::mem::take(&mut message.attachments);
+        if attachments.is_empty()
+            && let Some(snapshot) = message.message_snapshots.first_mut()
+        {
+            attachments = std::mem::take(&mut snapshot.message.attachments);
+        }
+        attachments.retain(|a| files.contains(&a.id));
+        message.attachments = attachments;
+        message.embeds = previews
+            .into_iter()
+            .map(crate::discord::preview_embed)
+            .collect();
+        message.message_snapshots = Vec::new();
+        message.referenced_message = None;
+        Some(message)
+    }
+
+    fn remember(&self, message: &Message) {
+        let mut seen = self.seen();
+        for item in media(&self.config, message)
+            .into_iter()
+            .take(self.config.max_images_per_message)
+        {
+            seen.insert(self.key(message.id, item));
+        }
+    }
+
+    /// So an update can bring back media whose scan was dropped.
+    fn forget(&self, message: &Message) {
+        let mut seen = self.seen();
+        for item in media(&self.config, message)
+            .into_iter()
+            .take(self.config.max_images_per_message)
+        {
+            seen.remove(self.key(message.id, item));
+        }
+    }
+
+    fn key(&self, message: Id<MessageMarker>, item: Media<'_>) -> u64 {
+        match item {
+            Media::File(attachment) => self
+                .hasher
+                .hash_one((message, 0u8, attachment.id)),
+            Media::Preview(url) => self
+                .hasher
+                .hash_one((message, 1u8, url)),
+        }
+    }
+
+    fn seen(&self) -> std::sync::MutexGuard<'_, Seen> {
+        self.seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn enqueue(&self, app: Arc<App>, message: Message, edited: bool) {
         if self.tx.is_none() {
             return;
         }
         let Some(guild) = message.guild_id else {
             return;
         };
+        if !edited {
+            self.remember(&message);
+        }
         let key = (guild, message.author.id);
-        let job = Job { app, message, enqueued: Instant::now() };
+        let job = Job { app, message, enqueued: Instant::now(), edited };
         let (job, flooded) = {
             let mut pending = self
                 .pending
@@ -161,6 +335,9 @@ impl ScamQueue {
         if let Some(flooded) = flooded {
             metrics::counter!("scam_scans_total", "result" => "flood").increment(1);
             let deleting = delete_later(&flooded.app, &flooded.message, "scam_flood");
+            if !deleting {
+                self.forget(&flooded.message);
+            }
             tracing::warn!(
                 guild = flooded
                     .message
@@ -188,8 +365,13 @@ impl ScamQueue {
                 ) => job,
             };
             metrics::counter!("scam_scans_total", "result" => "dropped").increment(1);
-            tracing::warn!("scam scan queue full; relaying without a scan");
-            relay_later(&job_back.app, job_back.message);
+            self.forget(&job_back.message);
+            if job_back.edited {
+                tracing::warn!("scam scan queue full; an edit's new images go unscanned");
+            } else {
+                tracing::warn!("scam scan queue full; relaying without a scan");
+                relay_later(&job_back.app, job_back.message);
+            }
             match self.finish(key) {
                 Some(next) => job = next,
                 None => return,
@@ -317,7 +499,6 @@ pub fn eligible<'a>(config: &ScamConfig, attachments: &'a [Attachment]) -> Vec<&
                 })
                 && a.size <= config.max_upload_bytes
         })
-        .take(config.max_images_per_message)
         .collect()
 }
 
@@ -362,10 +543,10 @@ pub fn start(app: &Arc<App>) {
 }
 
 async fn process(job: Job, engine: Option<&ImageWorker>) {
-    let Job { app, message, enqueued } = job;
+    let Job { app, message, enqueued, edited } = job;
     let Some(guild) = message.guild_id else { return };
     let key = (guild, message.author.id);
-    scan_message(&app, guild, message, enqueued, engine).await;
+    scan_message(&app, guild, message, enqueued, edited, engine).await;
     app.moderation.scam.done(key);
 }
 
@@ -374,6 +555,7 @@ async fn scan_message(
     guild: Id<GuildMarker>,
     message: Message,
     enqueued: Instant,
+    edited: bool,
     engine: Option<&ImageWorker>,
 ) {
     let config = &app.config.scam;
@@ -382,30 +564,33 @@ async fn scan_message(
     }
     let Some(engine) = engine else {
         metrics::counter!("scam_scans_total", "result" => "skipped").increment(1);
-        relay_later(app, message);
+        if !edited {
+            relay_later(app, message);
+        }
         return;
     };
     // Past the hold the copy goes out unscanned, but a late block still deletes and quarantines.
-    let mut relayed = false;
-    if enqueued.elapsed() >= config.job_ttl {
+    // An edit never relays: its post was relayed or held when it was created.
+    let mut relayed = edited;
+    if !relayed && enqueued.elapsed() >= config.job_ttl {
         metrics::counter!("scam_scans_total", "result" => "late").increment(1);
         relay_later(app, message.clone());
         relayed = true;
     }
 
-    for attachment in eligible(
-        config,
-        crate::discord::shown_attachments(&message),
-    ) {
+    for item in media(config, &message)
+        .into_iter()
+        .take(config.max_images_per_message)
+    {
         let started = Instant::now();
-        let scan = tokio::time::timeout(scan_limit(config), scan(app, engine, attachment)).await;
+        let scan = tokio::time::timeout(scan_limit(config), scan(app, engine, item)).await;
         metrics::histogram!("scam_scan_seconds").record(started.elapsed().as_secs_f64());
         let (text, score) = match scan {
             Ok(Ok((text, score, partial))) => {
                 // Scored on what was read; a steady count means OCR is too slow for the timeout.
                 if partial {
                     metrics::counter!("scam_scans_partial_total").increment(1);
-                    tracing::warn!(attachment = %attachment.id, "scam scan stopped at its deadline");
+                    tracing::warn!(media = %item, "scam scan stopped at its deadline");
                 }
                 (text, score)
             }
@@ -421,7 +606,7 @@ async fn scan_message(
                     guild = guild.get(),
                     channel = message.channel_id.get(),
                     message_id = message.id.get(),
-                    attachment = %attachment.id,
+                    media = %item,
                     user = message.author.id.get(),
                     error = %format_args!("{error:#}"),
                     "scam scan failed"
@@ -434,7 +619,7 @@ async fn scan_message(
                     guild = guild.get(),
                     channel = message.channel_id.get(),
                     message_id = message.id.get(),
-                    attachment = %attachment.id,
+                    media = %item,
                     "scam scan timed out"
                 );
                 continue;
@@ -451,6 +636,8 @@ async fn scan_message(
                 guild = guild.get(),
                 channel = message.channel_id.get(),
                 message_id = message.id.get(),
+                media = %item,
+                edited,
                 user = message.author.id.get(),
                 risk = score.risk,
                 reasons = ?score.reasons,
@@ -464,7 +651,8 @@ async fn scan_message(
             guild = guild.get(),
             channel = message.channel_id.get(),
             message_id = message.id.get(),
-            attachment = %attachment.id,
+            media = %item,
+            edited,
             user = message.author.id.get(),
             risk = score.risk,
             result = label,
@@ -485,15 +673,23 @@ fn scan_limit(config: &ScamConfig) -> std::time::Duration {
 async fn scan(
     app: &App,
     engine: &ImageWorker,
-    attachment: &Attachment,
+    item: Media<'_>,
 ) -> anyhow::Result<(String, scoring::Score, bool)> {
     let config = &app.config.scam;
+    let (url, size, copy) = match item {
+        Media::File(attachment) => (
+            attachment.url.as_str(),
+            attachment.size,
+            attachment.proxy_url.as_str(),
+        ),
+        // Already Discord's copy; the retry asks the proxy for WebP.
+        Media::Preview(url) => (url, 0, url),
+    };
     // Counts only while the worker is this scan's; both reads share it.
     let mut budget = config.scan_timeout * 4 / 5;
     // Discord's media proxy transcodes files our decoders refuse (e.g. arithmetic-coded JPEG),
     // and it is another host when a CDN download stalls, so scan the copy members see.
-    let failed: anyhow::Error = match download(app, &attachment.url, attachment.size, config).await
-    {
+    let failed: anyhow::Error = match download(app, url, size, config).await {
         Ok(bytes) => match engine.ocr(&bytes, &mut budget).await {
             Ok((text, partial)) => return Ok(scored(text, partial, config)),
             Err(error @ (WorkerError::Refused(_) | WorkerError::Crashed(_))) => error.into(),
@@ -504,11 +700,11 @@ async fn scan(
     if budget.is_zero() {
         return Err(WorkerError::Late.into());
     }
-    tracing::debug!(error = %format_args!("{failed:#}"), attachment = %attachment.id, "scanning Discord's copy instead");
-    let mut url = reqwest::Url::parse(&attachment.proxy_url)?;
-    url.query_pairs_mut()
+    tracing::debug!(error = %format_args!("{failed:#}"), media = %item, "scanning Discord's copy instead");
+    let mut copy = reqwest::Url::parse(copy)?;
+    copy.query_pairs_mut()
         .append_pair("format", "webp");
-    let shown = download(app, url.as_str(), 0, config)
+    let shown = download(app, copy.as_str(), 0, config)
         .await
         .with_context(|| format!("{failed:#}; Discord's copy"))?;
     let (text, partial) = engine.ocr(&shown, &mut budget).await?;
@@ -531,17 +727,21 @@ async fn download(
     config: &ScamConfig,
 ) -> anyhow::Result<Vec<u8>> {
     let response = app
+        .moderation
+        .scam
         .web
         .get(url)
         .timeout(config.download_timeout)
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .context("image download failed")?
-        .error_for_status()?;
+        .error_for_status()
+        .map_err(reqwest::Error::without_url)?;
     let mut body = Vec::with_capacity(size_hint.min(config.max_upload_bytes) as usize);
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
+        let chunk = chunk.map_err(reqwest::Error::without_url)?;
         if (body.len() + chunk.len()) as u64 > config.max_upload_bytes {
             anyhow::bail!("image exceeds size limit");
         }
@@ -626,18 +826,129 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn seen_forgets_the_oldest_past_its_cap() {
+        let mut seen = Seen::default();
+        for key in 0..=SEEN as u64 {
+            assert!(seen.insert(key));
+        }
+        assert!(!seen.insert(SEEN as u64));
+        assert!(seen.insert(0));
+        assert_eq!(seen.keys.len(), SEEN);
+        assert_eq!(seen.order.len(), SEEN);
+    }
+
+    #[test]
+    fn a_forgotten_key_added_again_stays() {
+        let mut seen = Seen::default();
+        for key in 0..SEEN as u64 {
+            seen.insert(key);
+        }
+        seen.remove(0);
+        assert!(seen.insert(0));
+        assert!(seen.keys.contains(&0));
+        assert_eq!(seen.keys.len(), seen.order.len());
+    }
+
     #[tokio::test]
-    async fn a_failed_download_scans_discords_copy() {
+    async fn media_past_the_cap_is_left_for_a_later_update() {
         let app = crate::app::test_app().await;
+        let queue = ScamQueue::new(&ScamConfig {
+            enabled: true,
+            max_images_per_message: 1,
+            ..app.config.scam.clone()
+        })
+        .unwrap();
+        let message: Message = serde_json::from_value(serde_json::json!({
+            "id": "1000", "channel_id": "20", "guild_id": "30",
+            "author": {"id": "7", "username": "a", "discriminator": "0", "avatar": null},
+            "content": "", "timestamp": "2026-11-08T00:00:00+00:00", "edited_timestamp": null,
+            "tts": false, "mention_everyone": false, "mentions": [], "mention_roles": [],
+            "attachments": [], "pinned": false, "type": 0,
+            "embeds": (["a", "b", "c"].map(|name| serde_json::json!({"type": "", "thumbnail": {
+                "url": "", "proxy_url": format!("https://images-ext-1.discordapp.net/external/{name}")}})))
+        }))
+        .unwrap();
+        queue.enqueue(Arc::clone(&app), message.clone(), false);
+        for name in ["b", "c"] {
+            let fresh = queue.unseen(message.clone()).unwrap();
+            assert_eq!(
+                crate::discord::preview_images(&fresh).collect::<Vec<_>>(),
+                [format!("https://images-ext-1.discordapp.net/external/{name}")]
+            );
+        }
+        assert!(queue.unseen(message).is_none());
+    }
+
+    #[tokio::test]
+    async fn an_update_scans_only_media_not_seen_yet() {
+        let app = crate::app::test_app().await;
+        let queue =
+            ScamQueue::new(&ScamConfig { enabled: true, ..app.config.scam.clone() }).unwrap();
+        let file = |id: &str| {
+            serde_json::json!({
+                "id": id, "filename": "a.png", "size": 10,
+                "url": format!("https://cdn.discordapp.com/{id}.png"),
+                "proxy_url": format!("https://media.discordapp.net/{id}.png"),
+                "content_type": "image/png"
+            })
+        };
+        let preview = |name: &str| {
+            serde_json::json!({"type": "", "thumbnail": {"url": "",
+                "proxy_url": format!("https://images-ext-1.discordapp.net/external/{name}")}})
+        };
+        let message = |attachments: Vec<serde_json::Value>, embeds: Vec<serde_json::Value>| {
+            serde_json::from_value::<Message>(serde_json::json!({
+                "id": "1000", "channel_id": "20", "guild_id": "30",
+                "author": {"id": "7", "username": "a", "discriminator": "0", "avatar": null},
+                "content": "", "timestamp": "2026-11-08T00:00:00+00:00", "edited_timestamp": null,
+                "tts": false, "mention_everyone": false, "mentions": [], "mention_roles": [],
+                "attachments": attachments, "embeds": embeds, "pinned": false, "type": 0
+            }))
+            .unwrap()
+        };
+        // The post's file was scanned when it was created.
+        queue.enqueue(
+            Arc::clone(&app),
+            message(vec![file("1")], vec![]),
+            false,
+        );
+        // Discord's preview update sends the file again; only the preview is new.
+        let update = message(vec![file("1")], vec![preview("p")]);
+        assert!(queue.has_unseen(&update));
+        let fresh = queue.unseen(update.clone()).unwrap();
+        assert!(fresh.attachments.is_empty());
+        assert_eq!(
+            crate::discord::preview_images(&fresh).collect::<Vec<_>>(),
+            ["https://images-ext-1.discordapp.net/external/p"]
+        );
+        assert!(!queue.has_unseen(&update));
+        assert!(queue.unseen(update).is_none());
+        // A file added by an edit is new.
+        let fresh = queue
+            .unseen(message(
+                vec![file("1"), file("2")],
+                vec![preview("p")],
+            ))
+            .unwrap();
+        assert_eq!(
+            fresh
+                .attachments
+                .iter()
+                .map(|a| a.id.get())
+                .collect::<Vec<_>>(),
+            [2]
+        );
+        assert!(fresh.embeds.is_empty());
+    }
+
+    /// Answers one connection per reply and returns the paths asked for.
+    async fn serve(replies: [&'static str; 2]) -> (String, tokio::task::JoinHandle<Vec<String>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
-            let replies = [
-                "HTTP/1.1 200 OK\r\ncontent-length: 1000\r\nconnection: close\r\n\r\ncut short",
-                "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
-            ];
             let mut paths = Vec::new();
             for reply in replies {
                 let (mut socket, _) = listener.accept().await.unwrap();
@@ -658,14 +969,28 @@ mod tests {
             }
             paths
         });
-        let attachment: Attachment = serde_json::from_value(serde_json::json!({
+        (base, server)
+    }
+
+    fn attachment(base: &str) -> Attachment {
+        serde_json::from_value(serde_json::json!({
             "id": "1", "filename": "a.jpg", "size": 1000,
             "url": format!("{base}/original.jpg"), "proxy_url": format!("{base}/copy.jpg"),
             "content_type": "image/jpeg", "width": 100, "height": 100
         }))
-        .unwrap();
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_failed_download_scans_discords_copy() {
+        let app = crate::app::test_app().await;
+        let (base, server) = serve([
+            "HTTP/1.1 200 OK\r\ncontent-length: 1000\r\nconnection: close\r\n\r\ncut short",
+            "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+        ])
+        .await;
         let worker = ImageWorker::new("test");
-        let error = scan(&app, &worker, &attachment)
+        let error = scan(&app, &worker, Media::File(&attachment(&base)))
             .await
             .unwrap_err();
         assert!(
@@ -673,7 +998,32 @@ mod tests {
             "{error:#}"
         );
         assert_eq!(
-            server.await.unwrap(),
+            tokio::time::timeout(std::time::Duration::from_secs(10), server)
+                .await
+                .unwrap()
+                .unwrap(),
+            ["/original.jpg", "/copy.jpg?format=webp"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_scan_download_never_follows_a_redirect_off_discord() {
+        let app = crate::app::test_app().await;
+        let away = "HTTP/1.1 302 Found\r\nlocation: /elsewhere.jpg\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+        let (base, server) = serve([away, away]).await;
+        let worker = ImageWorker::new("test");
+        let error = scan(&app, &worker, Media::File(&attachment(&base)))
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("redirect"),
+            "{error:#}"
+        );
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(10), server)
+                .await
+                .unwrap()
+                .unwrap(),
             ["/original.jpg", "/copy.jpg?format=webp"]
         );
     }
@@ -700,7 +1050,7 @@ mod tests {
         let mut id = 1;
         for author in 100..114 {
             for _ in 0..MAX_QUEUED_PER_MEMBER + MAX_WAITING_PER_MEMBER {
-                queue.enqueue(Arc::clone(&app), message(id, author));
+                queue.enqueue(Arc::clone(&app), message(id, author), false);
                 id += 1;
             }
         }
@@ -724,7 +1074,7 @@ mod tests {
         // A 4th message while full waits; a longest line's newest is deleted instead.
         let victim = (Id::new(30), Id::new(200));
         for _ in 0..=MAX_QUEUED_PER_MEMBER {
-            queue.enqueue(Arc::clone(&app), message(id, 200));
+            queue.enqueue(Arc::clone(&app), message(id, 200), false);
             id += 1;
         }
         let lines = queue.pending.lock().unwrap();
@@ -773,23 +1123,23 @@ mod tests {
         // 41 alts with 3 queued and 3 waiting, one with 3 queued and 2 waiting.
         for author in 100..141 {
             for _ in 0..6 {
-                queue.enqueue(Arc::clone(&app), message(id, author));
+                queue.enqueue(Arc::clone(&app), message(id, author), false);
                 id += 1;
             }
         }
         for _ in 0..5 {
-            queue.enqueue(Arc::clone(&app), message(id, 141));
+            queue.enqueue(Arc::clone(&app), message(id, 141), false);
             id += 1;
         }
         let _scanning = rx.try_recv().unwrap();
         // A member posting now fills the last waiting place with a line as long as the alts'.
         let victim = (Id::new(30), Id::new(200));
         for _ in 0..6 {
-            queue.enqueue(Arc::clone(&app), message(id, 200));
+            queue.enqueue(Arc::clone(&app), message(id, 200), false);
             id += 1;
         }
         assert_eq!(queue.pending.lock().unwrap().waiting, MAX_WAITING);
-        queue.enqueue(Arc::clone(&app), message(id, 141));
+        queue.enqueue(Arc::clone(&app), message(id, 141), false);
         let lines = queue.pending.lock().unwrap();
         assert_eq!(lines.members[&victim].waiting.len(), 3);
         assert_eq!(
@@ -816,9 +1166,9 @@ mod tests {
             .unwrap()
         };
         for id in 1..=5 {
-            queue.enqueue(Arc::clone(&app), message(id, 7));
+            queue.enqueue(Arc::clone(&app), message(id, 7), false);
         }
-        queue.enqueue(Arc::clone(&app), message(9, 8));
+        queue.enqueue(Arc::clone(&app), message(9, 8), false);
         let mut rx = queue.rx.lock().unwrap().take().unwrap();
         let mut queued = Vec::new();
         while let Ok(job) = rx.try_recv() {
