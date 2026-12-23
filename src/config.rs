@@ -146,10 +146,10 @@ impl ScamConfig {
             job_ttl: Duration::from_secs(var_or("SCAM_DETECT_JOB_TTL_SECS", 120)?),
             max_image_width: var_or("SCAM_DETECT_MAX_IMAGE_WIDTH", 1600)?,
             max_decoded_pixels: var_or("SCAM_DETECT_MAX_DECODED_PIXELS", 16_777_216)?,
-            // Above 272 the worst case can hit the 512 MiB container limit.
-            worker_memory_mb: match var_or("SCAM_DETECT_WORKER_MEMORY_MB", 272u64)? {
-                mb @ 128..=272 => mb,
-                _ => bail!("SCAM_DETECT_WORKER_MEMORY_MB must be 128..=272"),
+            // The container needs about 240 MiB more than this for the bot itself.
+            worker_memory_mb: match var_or("SCAM_DETECT_WORKER_MEMORY_MB", 768u64)? {
+                mb @ 128..=1024 => mb,
+                _ => bail!("SCAM_DETECT_WORKER_MEMORY_MB must be 128..=1024"),
             },
             text_limit: var_or("SCAM_DETECT_OCR_TEXT_LIMIT", 3000)?,
             block_threshold: var_or("SCAM_DETECT_BLOCK_THRESHOLD", 0.80)?,

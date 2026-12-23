@@ -117,6 +117,28 @@ pub async fn on_message(app: &Arc<App>, message: &Message) -> bool {
         return false;
     }
 
+    if caught_spamming(app, guild, message).await {
+        return true;
+    }
+
+    if app
+        .moderation
+        .scam
+        .should_scan(app, guild, message)
+    {
+        app.moderation.scam.enqueue(
+            Arc::clone(app),
+            crate::discord::without_reply(message),
+            false,
+        );
+        return relay_held(app, guild, message);
+    }
+    false
+}
+
+/// Deletes the posts and quarantines the member if this one makes them a spammer.
+async fn caught_spamming(app: &Arc<App>, guild: Id<GuildMarker>, message: &Message) -> bool {
+    let user = message.author.id;
     let observed = Observed {
         guild,
         user,
@@ -177,31 +199,33 @@ pub async fn on_message(app: &Arc<App>, message: &Message) -> bool {
         }
         return true;
     }
-
-    if app
-        .moderation
-        .scam
-        .should_scan(app, guild, message)
-    {
-        app.moderation.scam.enqueue(
-            Arc::clone(app),
-            crate::discord::without_reply(message),
-            false,
-        );
-        return relay_held(app, guild, message);
-    }
     false
 }
 
-/// Edits and Discord's own link previews arrive as updates; only new images in them matter.
-/// Called on the gateway loop, so it stays cheap.
+/// Edits and Discord's own link previews arrive as updates; only new files and images in them
+/// matter. Called on the gateway loop, so it stays cheap.
 pub fn wants_update(app: &App, message: &Message) -> bool {
-    scam_target(app, message).is_some() && app.moderation.scam.has_unseen(message)
+    moderated(app, message).is_some_and(|guild| {
+        adds_files(message, db::now())
+            || (scans(app, guild) && app.moderation.scam.has_unseen(message))
+    })
+}
+
+/// Whether an edit just put files in the post. A post's own files are older than the post, and
+/// fixing up old posts is not spam.
+fn adds_files(message: &Message, now: i64) -> bool {
+    const DISCORD_EPOCH: i64 = 1_420_070_400;
+    crate::discord::shown_attachments(message)
+        .iter()
+        .any(|file| {
+            let uploaded = (file.id.get() >> 22) as i64 / 1000 + DISCORD_EPOCH;
+            file.id.get() > message.id.get() && now - uploaded < spam::WINDOW.as_secs() as i64
+        })
 }
 
 /// A member with an open case is caught by the scan, which deletes their message.
 pub async fn on_update(app: &Arc<App>, message: Message) {
-    let Some(guild) = scam_target(app, &message) else {
+    let Some(guild) = moderated(app, &message) else {
         return;
     };
     let user = message.author.id;
@@ -225,7 +249,17 @@ pub async fn on_update(app: &Arc<App>, message: Message) {
         Ok(None) => {}
         Err(error) => tracing::error!(%error, "quarantine lookup failed"),
     }
-    if let Some(fresh) = app.moderation.scam.unseen(message) {
+    // Files can be edited into posts that looked harmless when they were created. Without the
+    // member's roles an administrator can't be told apart.
+    if adds_files(&message, db::now())
+        && message.member.is_some()
+        && caught_spamming(app, guild, &message).await
+    {
+        return;
+    }
+    if scans(app, guild)
+        && let Some(fresh) = app.moderation.scam.unseen(message)
+    {
         app.moderation
             .scam
             .enqueue(Arc::clone(app), fresh, true);
@@ -257,8 +291,8 @@ fn delete_quarantined(
     });
 }
 
-/// The gates `on_message` applies before a scan.
-fn scam_target(app: &App, message: &Message) -> Option<Id<GuildMarker>> {
+/// The gates `on_message` applies before a spam check.
+fn moderated(app: &App, message: &Message) -> Option<Id<GuildMarker>> {
     let guild = message.guild_id?;
     if message.author.bot
         || message
@@ -269,19 +303,21 @@ fn scam_target(app: &App, message: &Message) -> Option<Id<GuildMarker>> {
             message.kind,
             MessageType::Regular | MessageType::Reply
         )
-        || !app.moderation.scam.enabled()
     {
         return None;
     }
     let config = app.guild(guild);
-    (config.scam_detect
-        && config
-            .role_id(RoleKind::Quarantine)
-            .is_some()
+    (config
+        .role_id(RoleKind::Quarantine)
+        .is_some()
         && config
             .channel(ChannelKind::Quarantine)
             .is_some())
     .then_some(guild)
+}
+
+fn scans(app: &App, guild: Id<GuildMarker>) -> bool {
+    app.moderation.scam.enabled() && app.guild(guild).scam_detect
 }
 
 fn relay_held(
@@ -406,6 +442,84 @@ mod tests {
                 .is_some()
         );
         assert!(!wants_update(&app, &update(false)));
+    }
+
+    #[tokio::test]
+    async fn only_files_just_edited_in_count_as_spam() {
+        let app = crate::app::test_app().await;
+        let (guild, user) = (Id::new(30), Id::new(7));
+        app.guilds
+            .set_role(
+                guild,
+                RoleKind::Quarantine,
+                crate::guild::RoleBinding { id: Id::new(5), self_assignable: false },
+            )
+            .await
+            .unwrap();
+        app.guilds
+            .set_channel(guild, ChannelKind::Quarantine, Id::new(6))
+            .await
+            .unwrap();
+        let snowflake =
+            |ago: Duration| ((db::now() as u64 - ago.as_secs() - 1_420_070_400) * 1000) << 22;
+        let update = |n: u64, posted: Duration, uploaded: Duration, member: bool| -> Message {
+            let mut message = serde_json::json!({
+                "id": (snowflake(posted) + n).to_string(), "channel_id": (20 + n).to_string(),
+                "guild_id": "30", "content": ".",
+                "author": {"id": "7", "username": "a", "discriminator": "0", "avatar": null},
+                "timestamp": "2026-11-08T00:00:00+00:00", "edited_timestamp": null,
+                "tts": false, "mention_everyone": false, "mentions": [], "mention_roles": [],
+                "pinned": false, "type": 0, "embeds": [],
+                "attachments": [{
+                    "id": (snowflake(uploaded) + n).to_string(), "filename": "a.mp4", "size": 10,
+                    "url": "https://cdn.discordapp.com/a.mp4",
+                    "proxy_url": "https://media.discordapp.net/a.mp4",
+                    "content_type": "video/mp4", "width": 960, "height": 1280
+                }]
+            });
+            if member {
+                message["member"] = serde_json::json!({"roles": [], "joined_at": null,
+                    "deaf": false, "mute": false, "flags": 0});
+            }
+            serde_json::from_value(message).unwrap()
+        };
+        let (day, minute, second) = (
+            Duration::from_secs(86_400),
+            Duration::from_secs(60),
+            Duration::from_secs(1),
+        );
+        // Old posts touched up now, a link preview on a new post, and a day-old edit.
+        for (posted, uploaded) in [(day, day + second), (second, 2 * second), (2 * day, day)] {
+            assert!(!wants_update(
+                &app,
+                &update(0, posted, uploaded, true)
+            ));
+        }
+        on_update(&app, update(0, minute, second, false)).await;
+        assert_eq!(app.moderation.spam.remembered(), 0);
+        for n in 0..3 {
+            let edited = update(n, minute, second, true);
+            assert!(wants_update(&app, &edited));
+            on_update(&app, edited.clone()).await;
+            on_update(&app, edited).await;
+        }
+        assert_eq!(app.moderation.spam.remembered(), 3);
+        let last = update(3, minute, second, true);
+        let verdict = app.moderation.spam.observe(
+            &Observed {
+                guild,
+                user,
+                channel: last.channel_id,
+                message: last.id,
+                content: &last.content,
+                attachments: &last.attachments,
+            },
+            Instant::now(),
+        );
+        assert!(
+            matches!(&verdict, Verdict::Spam { messages, .. } if messages.len() == 4),
+            "{verdict:?}"
+        );
     }
 
     #[tokio::test]

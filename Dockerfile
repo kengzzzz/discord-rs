@@ -49,7 +49,7 @@ ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
     TZ=Asia/Bangkok \
     DATABASE_PATH=/data/bot.sqlite3 \
     SCAM_DETECT_MODELS_DIR=/usr/share/ocrs \
-    RTEN_NUM_THREADS=2
+    RTEN_NUM_THREADS=3
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 CMD ["healthcheck"]
 

@@ -50,7 +50,7 @@ cargo test
 
 ## Docker
 
-The image runs as uid 1000 with a read-only root filesystem, so mount a writable `/data` directory owned by uid 1000. Give the container a 512 MiB memory limit. The health check is at `:8080/healthz` and Prometheus metrics are at `:8080/metrics`. Shutdown can take up to 27 s, so set `stop_grace_period: 30s` in Compose.
+The image runs as uid 1000 with a read-only root filesystem, so mount a writable `/data` directory owned by uid 1000. Give the container a 2 GiB memory limit; the image worker caps itself at 768 MiB. The health check is at `:8080/healthz` and Prometheus metrics are at `:8080/metrics`. Shutdown can take up to 27 s, so set `stop_grace_period: 30s` in Compose.
 
 ## License
 

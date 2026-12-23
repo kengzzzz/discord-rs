@@ -49,9 +49,17 @@ const MAX_PREVIEWS: usize = 10;
 /// A proxy URL carries the original one, which the poster controls.
 const MAX_PREVIEW_URL: usize = 2048;
 
-/// Image URLs of the link previews a member sees, a forward's included. All are Discord proxy URLs
+/// One image of a link preview, with its size if Discord gave one.
+#[derive(Clone, Copy, Debug)]
+pub struct Preview<'a> {
+    pub url: &'a str,
+    pub width: Option<u64>,
+    pub height: Option<u64>,
+}
+
+/// Images of the link previews a member sees, a forward's included. All have Discord proxy URLs
 /// once `slim` has run.
-pub fn preview_images(message: &Message) -> impl Iterator<Item = &str> {
+pub fn preview_images(message: &Message) -> impl Iterator<Item = Preview<'_>> {
     let embeds = if message.embeds.is_empty() {
         message
             .message_snapshots
@@ -63,18 +71,21 @@ pub fn preview_images(message: &Message) -> impl Iterator<Item = &str> {
     embeds
         .iter()
         .flat_map(|embed| {
-            [
-                embed
-                    .image
-                    .as_ref()
-                    .and_then(|i| i.proxy_url.as_deref()),
-                embed
-                    .thumbnail
-                    .as_ref()
-                    .and_then(|t| t.proxy_url.as_deref()),
-            ]
+            let image = embed
+                .image
+                .as_ref()
+                .map(|i| (&i.proxy_url, i.width, i.height));
+            let thumbnail = embed
+                .thumbnail
+                .as_ref()
+                .map(|t| (&t.proxy_url, t.width, t.height));
+            [image, thumbnail]
         })
         .flatten()
+        .filter_map(|(url, width, height)| {
+            url.as_deref()
+                .map(|url| Preview { url, width, height })
+        })
 }
 
 /// Discord's CDN and media proxies, the only hosts a scan downloads from.
@@ -91,7 +102,7 @@ pub fn discord_media(url: &str) -> bool {
         })
 }
 
-pub fn preview_embed(proxy_url: String) -> Embed {
+pub fn preview_embed(proxy_url: String, width: Option<u64>, height: Option<u64>) -> Embed {
     Embed {
         author: None,
         color: None,
@@ -103,10 +114,10 @@ pub fn preview_embed(proxy_url: String) -> Embed {
         kind: String::new(),
         provider: None,
         thumbnail: Some(EmbedThumbnail {
-            height: None,
+            height,
             proxy_url: Some(proxy_url),
             url: String::new(),
-            width: None,
+            width,
         }),
         timestamp: None,
         title: None,
@@ -124,18 +135,20 @@ fn keep_preview_images(embeds: &mut Vec<Embed>) {
         if embed.kind == "gifv" {
             continue;
         }
-        let image = embed.image.and_then(|i| i.proxy_url);
+        let image = embed
+            .image
+            .and_then(|i| Some((i.proxy_url?, i.width, i.height)));
         let thumbnail = embed
             .thumbnail
-            .and_then(|t| t.proxy_url);
-        for url in [image, thumbnail].into_iter().flatten() {
+            .and_then(|t| Some((t.proxy_url?, t.width, t.height)));
+        for (url, width, height) in [image, thumbnail].into_iter().flatten() {
             if kept.len() < MAX_PREVIEWS
                 && discord_media(&url)
                 && !kept
                     .iter()
                     .any(|e: &Embed| thumbnail_url(e) == Some(url.as_str()))
             {
-                kept.push(preview_embed(url));
+                kept.push(preview_embed(url, width, height));
             }
         }
     }
@@ -545,7 +558,9 @@ mod tests {
         let mut expected = vec![proxy("a"), proxy("big"), proxy("og")];
         expected.extend((0..7).map(|n| proxy(&format!("n{n}"))));
         assert_eq!(
-            preview_images(&message).collect::<Vec<_>>(),
+            preview_images(&message)
+                .map(|p| p.url)
+                .collect::<Vec<_>>(),
             expected
         );
         assert!(message.embeds.iter().all(|e| {

@@ -10,7 +10,7 @@ use twilight_model::{
     channel::Attachment,
     id::{
         Id,
-        marker::{ChannelMarker, GuildMarker, MessageMarker, UserMarker},
+        marker::{AttachmentMarker, ChannelMarker, GuildMarker, MessageMarker, UserMarker},
     },
 };
 
@@ -50,6 +50,7 @@ struct Entry {
     guild: Id<GuildMarker>,
     user: Id<UserMarker>,
     message: MessageRef,
+    newest_file: Option<Id<AttachmentMarker>>,
     exact: Option<NonZeroU64>,
     campaign: Option<NonZeroU64>,
 }
@@ -89,6 +90,22 @@ impl SpamDetector {
         let mut windows = self.windows();
         windows.forget_expired(now);
         let (guild, user) = (msg.guild, msg.user);
+        let newest_file = msg
+            .attachments
+            .iter()
+            .map(|a| a.id)
+            .max();
+        // Edits show a message again, sometimes out of order. It counts anew only with a newer file.
+        if let Some(index) = windows
+            .entries
+            .iter()
+            .position(|e| e.of(guild, user) && e.message == (msg.channel, msg.message))
+        {
+            if newest_file <= windows.entries[index].newest_file {
+                return Verdict::Clean;
+            }
+            windows.entries.remove(index);
+        }
         if windows
             .entries
             .iter()
@@ -117,6 +134,7 @@ impl SpamDetector {
             guild,
             user,
             message: (msg.channel, msg.message),
+            newest_file,
             exact: exact.map(nonzero),
             campaign: campaign.map(nonzero),
         });
@@ -447,6 +465,63 @@ mod tests {
             observe(&d, 14, 6, "free nitro for everyone", &[], t),
             Verdict::Clean
         );
+    }
+
+    #[test]
+    fn an_edit_counts_only_when_it_adds_a_file() {
+        let d = SpamDetector::default();
+        let t = Instant::now();
+        let file = |id: u64, size| Attachment { id: Id::new(id), ..attachment(size) };
+        let caption = "here you go everyone";
+        // Different pictures, all given the same caption afterwards.
+        for n in 1..=4 {
+            let own = [file(n, 100 + n)];
+            observe(
+                &d,
+                n,
+                n,
+                &format!("picture of thing {n} from today"),
+                &own,
+                t,
+            );
+            assert_eq!(
+                observe(&d, n, n, caption, &own, t),
+                Verdict::Clean
+            );
+        }
+        // Then the same file is added to each. An event from before that changes nothing.
+        let mut last = Verdict::Clean;
+        for n in 1..=4 {
+            assert_eq!(last, Verdict::Clean);
+            last = observe(&d, n, n, "", &[file(10 + n, 777)], t);
+            if n < 4 {
+                observe(&d, n, n, caption, &[file(n, 100 + n)], t);
+            }
+        }
+        let Verdict::Spam { messages, .. } = last else {
+            panic!("expected spam");
+        };
+        assert_eq!(messages.len(), 4);
+    }
+
+    #[test]
+    fn a_message_seen_again_is_not_newer() {
+        let d = SpamDetector::default();
+        let t = Instant::now();
+        let att = [attachment(777)];
+        let later = t + WINDOW - Duration::from_secs(1);
+        for (channel, at) in [(20, t), (20, later), (21, later), (22, later)] {
+            observe(&d, channel, channel, "", &att, at);
+        }
+        let after = t + WINDOW + Duration::from_secs(1);
+        assert_eq!(
+            observe(&d, 23, 23, "", &att, after),
+            Verdict::Clean
+        );
+        assert!(matches!(
+            observe(&d, 24, 24, "", &att, after),
+            Verdict::Spam { .. }
+        ));
     }
 
     #[test]

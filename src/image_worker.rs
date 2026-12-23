@@ -131,31 +131,35 @@ fn handle(
         LOAD => loaded(engine, config).map(|_| (Vec::new(), false)),
         OCR => {
             let engine = loaded(engine, config)?;
-            // Transparent images show on light or dark, so read both or framing can hide text.
             let mut best: Option<(f32, String)> = None;
             // Any read cut by the deadline makes the result partial.
             let mut cut = false;
-            let images = ocr::decode(&payload, config)?;
+            let mut blocked = false;
+            // Half the time at most goes to decoding an animation; the rest is for reading it.
+            let left = deadline.saturating_duration_since(Instant::now());
+            let ocr::Decoded { images, missing } =
+                ocr::decode(&payload, config, deadline - left / 2)?;
+            // If nothing blocks, Discord's copy is scanned next and needs time too.
+            let deadline = if missing.is_some() {
+                deadline - deadline.saturating_duration_since(Instant::now()) / 2
+            } else {
+                deadline
+            };
             let count = images.len() as u32;
             for (index, image) in images.iter().enumerate() {
-                // Split the time left, so the dark read still runs.
                 let left = deadline.saturating_duration_since(Instant::now());
-                let share = deadline - left + left / (count - index as u32);
-                let (text, partial) = match engine.read(image, config, share) {
-                    Ok(read) => read,
-                    // Keep what the first read found.
-                    Err(error) if best.is_some() => {
-                        tracing::warn!(%error, "second OCR read failed");
-                        break;
-                    }
-                    Err(error) => return Err(error),
-                };
-                let risk = scoring::score_text(
+                if index > 0 && left.is_zero() {
+                    cut = true;
+                    break;
+                }
+                // Leave time for the next one, such as a transparent image's dark read.
+                let share = deadline - left + left / (count - index as u32).min(2);
+                let (text, partial) = engine.read(image, config, share)?;
+                let scoring::Score { risk, action, .. } = scoring::score_text(
                     &text,
                     config.block_threshold,
                     config.review_threshold,
-                )
-                .risk;
+                );
                 if best
                     .as_ref()
                     .is_none_or(|(top, ..)| risk > *top)
@@ -165,6 +169,16 @@ fn handle(
                 if partial {
                     cut = true;
                 }
+                if action == scoring::Action::Block {
+                    blocked = true;
+                    break;
+                }
+            }
+            // Refused, so the scan tries Discord's copy instead of trusting what was read.
+            if let Some(missing) = missing
+                && !blocked
+            {
+                anyhow::bail!("animation could not be read in full: {missing}");
             }
             let (_, text) = best.unwrap_or_default();
             Ok((text.into_bytes(), cut))

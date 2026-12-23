@@ -43,7 +43,7 @@ struct Job {
 #[derive(Clone, Copy)]
 enum Media<'a> {
     File(&'a Attachment),
-    Preview(&'a str),
+    Preview(crate::discord::Preview<'a>),
 }
 
 impl std::fmt::Display for Media<'_> {
@@ -61,12 +61,12 @@ fn media<'a>(config: &ScamConfig, message: &'a Message) -> Vec<Media<'a>> {
         .into_iter()
         .map(Media::File)
         .collect();
-    for url in crate::discord::preview_images(message) {
+    for preview in crate::discord::preview_images(message) {
         if !items
             .iter()
-            .any(|item| matches!(item, Media::Preview(seen) if *seen == url))
+            .any(|item| matches!(item, Media::Preview(seen) if seen.url == preview.url))
         {
-            items.push(Media::Preview(url));
+            items.push(Media::Preview(preview));
         }
     }
     items
@@ -209,7 +209,11 @@ impl ScamQueue {
                 if seen.insert(self.key(message.id, item)) {
                     match item {
                         Media::File(attachment) => files.push(attachment.id),
-                        Media::Preview(url) => previews.push(url.to_owned()),
+                        Media::Preview(p) => previews.push(crate::discord::preview_embed(
+                            p.url.to_owned(),
+                            p.width,
+                            p.height,
+                        )),
                     }
                 }
             }
@@ -226,10 +230,7 @@ impl ScamQueue {
         }
         attachments.retain(|a| files.contains(&a.id));
         message.attachments = attachments;
-        message.embeds = previews
-            .into_iter()
-            .map(crate::discord::preview_embed)
-            .collect();
+        message.embeds = previews;
         message.message_snapshots = Vec::new();
         message.referenced_message = None;
         Some(message)
@@ -261,9 +262,9 @@ impl ScamQueue {
             Media::File(attachment) => self
                 .hasher
                 .hash_one((message, 0u8, attachment.id)),
-            Media::Preview(url) => self
+            Media::Preview(preview) => self
                 .hasher
-                .hash_one((message, 1u8, url)),
+                .hash_one((message, 1u8, preview.url)),
         }
     }
 
@@ -494,7 +495,12 @@ pub fn eligible<'a>(config: &ScamConfig, attachments: &'a [Attachment]) -> Vec<&
                 .is_some_and(|t| {
                     matches!(
                         t,
-                        "image/png" | "image/jpeg" | "image/webp" | "image/gif" | "image/bmp"
+                        "image/png"
+                            | "image/apng"
+                            | "image/jpeg"
+                            | "image/webp"
+                            | "image/gif"
+                            | "image/bmp"
                     )
                 })
                 && a.size <= config.max_upload_bytes
@@ -665,9 +671,55 @@ async fn scan_message(
     }
 }
 
+/// Discord's copy is asked for at about the size we read, so an image too large or slow for us
+/// comes back readable.
+const COPY_PIXELS: u64 = 3_500_000;
+
+fn discord_copy(item: Media<'_>, animated: bool) -> Option<String> {
+    let (url, width, height) = match item {
+        Media::File(file) => (file.proxy_url.as_str(), file.width, file.height),
+        Media::Preview(preview) => (preview.url, preview.width, preview.height),
+    };
+    let mut copy = reqwest::Url::parse(url).ok()?;
+    // Discord obeys the first of two, and a link can carry the poster's own.
+    let kept: Vec<_> = copy
+        .query_pairs()
+        .into_owned()
+        .filter(|(name, _)| {
+            !matches!(
+                name.as_str(),
+                "format" | "animated" | "width" | "height" | "quality"
+            )
+        })
+        .collect();
+    let mut query = copy.query_pairs_mut();
+    query
+        .clear()
+        .extend_pairs(kept)
+        .append_pair("format", "webp");
+    if animated {
+        query.append_pair("animated", "true");
+    }
+    if let (Some(width), Some(height)) = (width, height)
+        && width.saturating_mul(height) > COPY_PIXELS
+    {
+        let scale = (COPY_PIXELS as f64 / (width as f64 * height as f64)).sqrt();
+        let side = |length: u64| {
+            ((length as f64 * scale) as u64)
+                .max(1)
+                .to_string()
+        };
+        query
+            .append_pair("width", &side(width))
+            .append_pair("height", &side(height));
+    }
+    drop(query);
+    Some(copy.into())
+}
+
 /// A backstop only; each step has its own limit.
 fn scan_limit(config: &ScamConfig) -> std::time::Duration {
-    config.scan_timeout * 2 + config.download_timeout * 2
+    config.scan_timeout * 2 + config.download_timeout * 3
 }
 
 async fn scan(
@@ -676,39 +728,48 @@ async fn scan(
     item: Media<'_>,
 ) -> anyhow::Result<(String, scoring::Score, bool)> {
     let config = &app.config.scam;
-    let (url, size, copy) = match item {
-        Media::File(attachment) => (
-            attachment.url.as_str(),
-            attachment.size,
-            attachment.proxy_url.as_str(),
-        ),
-        // Already Discord's copy; the retry asks the proxy for WebP.
-        Media::Preview(url) => (url, 0, url),
-    };
-    // Counts only while the worker is this scan's; both reads share it.
-    let mut budget = config.scan_timeout * 4 / 5;
     // Discord's media proxy transcodes files our decoders refuse (e.g. arithmetic-coded JPEG),
-    // and it is another host when a CDN download stalls, so scan the copy members see.
-    let failed: anyhow::Error = match download(app, url, size, config).await {
-        Ok(bytes) => match engine.ocr(&bytes, &mut budget).await {
-            Ok((text, partial)) => return Ok(scored(text, partial, config)),
-            Err(error @ (WorkerError::Refused(_) | WorkerError::Crashed(_))) => error.into(),
-            Err(error) => return Err(error.into()),
-        },
-        Err(error) => error,
+    // and it is another host when a CDN download stalls, so scan the copy members see. Without
+    // `animated` it is only the first frame, which can be a decoy.
+    let sources = match item {
+        Media::File(file) => [
+            Some((file.url.clone(), file.size, false)),
+            discord_copy(item, true).map(|url| (url, 0, false)),
+            discord_copy(item, false).map(|url| (url, 0, true)),
+        ],
+        // Already Discord's copy.
+        Media::Preview(preview) => [
+            discord_copy(item, true).map(|url| (url, 0, false)),
+            discord_copy(item, false).map(|url| (url, 0, true)),
+            Some((preview.url.to_owned(), 0, true)),
+        ],
     };
-    if budget.is_zero() {
-        return Err(WorkerError::Late.into());
+    // Counts only while the worker is this scan's; all reads share it.
+    let mut budget = config.scan_timeout * 4 / 5;
+    let mut failed: Option<anyhow::Error> = None;
+    for (url, size, still) in sources.into_iter().flatten() {
+        if budget.is_zero() {
+            break;
+        }
+        let error = match download(app, &url, size, config).await {
+            Ok(bytes) => match engine.ocr(&bytes, &mut budget).await {
+                Ok((text, partial)) => {
+                    if still && let Some(failed) = failed {
+                        tracing::warn!(error = %format_args!("{failed:#}"), media = %item, "only a still copy could be read");
+                    }
+                    return Ok(scored(text, partial, config));
+                }
+                Err(error @ (WorkerError::Refused(_) | WorkerError::Crashed(_))) => error.into(),
+                Err(error) => return Err(error.into()),
+            },
+            Err(error) => error,
+        };
+        failed = Some(match failed {
+            Some(before) => error.context(format!("{before:#}; Discord's copy")),
+            None => error,
+        });
     }
-    tracing::debug!(error = %format_args!("{failed:#}"), media = %item, "scanning Discord's copy instead");
-    let mut copy = reqwest::Url::parse(copy)?;
-    copy.query_pairs_mut()
-        .append_pair("format", "webp");
-    let shown = download(app, copy.as_str(), 0, config)
-        .await
-        .with_context(|| format!("{failed:#}; Discord's copy"))?;
-    let (text, partial) = engine.ocr(&shown, &mut budget).await?;
-    Ok(scored(text, partial, config))
+    Err(failed.unwrap_or_else(|| anyhow::anyhow!("no address to scan")))
 }
 
 fn scored(text: String, partial: bool, config: &ScamConfig) -> (String, scoring::Score, bool) {
@@ -873,7 +934,9 @@ mod tests {
         for name in ["b", "c"] {
             let fresh = queue.unseen(message.clone()).unwrap();
             assert_eq!(
-                crate::discord::preview_images(&fresh).collect::<Vec<_>>(),
+                crate::discord::preview_images(&fresh)
+                    .map(|p| p.url)
+                    .collect::<Vec<_>>(),
                 [format!("https://images-ext-1.discordapp.net/external/{name}")]
             );
         }
@@ -919,7 +982,9 @@ mod tests {
         let fresh = queue.unseen(update.clone()).unwrap();
         assert!(fresh.attachments.is_empty());
         assert_eq!(
-            crate::discord::preview_images(&fresh).collect::<Vec<_>>(),
+            crate::discord::preview_images(&fresh)
+                .map(|p| p.url)
+                .collect::<Vec<_>>(),
             ["https://images-ext-1.discordapp.net/external/p"]
         );
         assert!(!queue.has_unseen(&update));
@@ -943,7 +1008,9 @@ mod tests {
     }
 
     /// Answers one connection per reply and returns the paths asked for.
-    async fn serve(replies: [&'static str; 2]) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+    async fn serve<const N: usize>(
+        replies: [&'static str; N],
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .unwrap();
@@ -987,6 +1054,7 @@ mod tests {
         let (base, server) = serve([
             "HTTP/1.1 200 OK\r\ncontent-length: 1000\r\nconnection: close\r\n\r\ncut short",
             "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
         ])
         .await;
         let worker = ImageWorker::new("test");
@@ -1002,7 +1070,55 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap(),
-            ["/original.jpg", "/copy.jpg?format=webp"]
+            ["/original.jpg", "/copy.jpg?format=webp&animated=true", "/copy.jpg?format=webp"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_link_previews_animation_is_asked_for_first() {
+        let app = crate::app::test_app().await;
+        let missing = "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+        let (base, server) = serve([missing; 3]).await;
+        let worker = ImageWorker::new("test");
+        let url = format!("{base}/preview.webp?animated=false&ex=1");
+        let preview = crate::discord::Preview { url: &url, width: Some(3000), height: Some(3000) };
+        assert!(
+            scan(&app, &worker, Media::Preview(preview))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(10), server)
+                .await
+                .unwrap()
+                .unwrap(),
+            [
+                "/preview.webp?ex=1&format=webp&animated=true&width=1870&height=1870",
+                "/preview.webp?ex=1&format=webp&width=1870&height=1870",
+                "/preview.webp?animated=false&ex=1"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_large_animation_is_asked_for_at_a_readable_size() {
+        let mut file = attachment("https://media.discordapp.net");
+        let copy = |file: &Attachment, animated| {
+            let url = discord_copy(Media::File(file), animated).unwrap();
+            url.split_once('?')
+                .unwrap()
+                .1
+                .to_owned()
+        };
+        assert_eq!(copy(&file, true), "format=webp&animated=true");
+        (file.width, file.height) = (Some(4000), Some(4000));
+        assert_eq!(
+            copy(&file, true),
+            "format=webp&animated=true&width=1870&height=1870"
+        );
+        assert_eq!(
+            copy(&file, false),
+            "format=webp&width=1870&height=1870"
         );
     }
 
@@ -1010,7 +1126,7 @@ mod tests {
     async fn a_scan_download_never_follows_a_redirect_off_discord() {
         let app = crate::app::test_app().await;
         let away = "HTTP/1.1 302 Found\r\nlocation: /elsewhere.jpg\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
-        let (base, server) = serve([away, away]).await;
+        let (base, server) = serve([away; 3]).await;
         let worker = ImageWorker::new("test");
         let error = scan(&app, &worker, Media::File(&attachment(&base)))
             .await
@@ -1024,7 +1140,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap(),
-            ["/original.jpg", "/copy.jpg?format=webp"]
+            ["/original.jpg", "/copy.jpg?format=webp&animated=true", "/copy.jpg?format=webp"]
         );
     }
 
