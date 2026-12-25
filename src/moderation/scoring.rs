@@ -97,13 +97,11 @@ pub fn score_text(text: &str, block_threshold: f32, review_threshold: f32) -> Sc
         (
             "crypto deposit-withdraw pattern",
             7,
-            has_any(
-                &normalized,
-                &["crypto", "usdt", "btc", "eth", "wallet"],
-            ) && has_any(
-                &normalized,
-                &["deposit", "withdraw", "withdrawal"],
-            ),
+            has_any(&normalized, &["crypto", "usdt", "btc", "eth"])
+                && has_any(
+                    &normalized,
+                    &["deposit", "withdraw", "withdrawal"],
+                ),
         ),
         (
             "social reward-promo pattern",
@@ -252,6 +250,17 @@ mod tests {
         assert!(!checkout.reasons.contains(&"eth"));
         let crypto = score("Send ETH or BTC to your wallet, deposit now");
         assert!(crypto.reasons.contains(&"eth") && crypto.reasons.contains(&"btc"));
+    }
+
+    #[test]
+    fn a_plain_wallet_screen_is_not_blocked() {
+        for text in [
+            "Wallet Balance 1,250.00 Deposit Withdraw Transfer History",
+            "My Wallet $20.00 Deposit Withdraw",
+            "Withdrawal $50 to PayPal wallet completed",
+        ] {
+            assert_ne!(score(text).action, Action::Block, "{text}");
+        }
     }
 
     #[test]

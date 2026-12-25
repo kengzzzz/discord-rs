@@ -56,8 +56,8 @@ impl std::fmt::Display for Media<'_> {
 }
 
 /// Every candidate; a job scans at most `max_images_per_message` of them.
-fn media<'a>(config: &ScamConfig, message: &'a Message) -> Vec<Media<'a>> {
-    let mut items: Vec<Media<'a>> = eligible(config, crate::discord::shown_attachments(message))
+fn media(message: &Message) -> Vec<Media<'_>> {
+    let mut items: Vec<Media<'_>> = eligible(crate::discord::shown_attachments(message))
         .into_iter()
         .map(Media::File)
         .collect();
@@ -181,19 +181,17 @@ impl ScamQueue {
     }
 
     pub fn should_scan(&self, app: &App, guild: Id<GuildMarker>, message: &Message) -> bool {
-        self.enabled() && app.guild(guild).scam_detect && !media(&self.config, message).is_empty()
+        self.enabled() && app.guild(guild).scam_detect && !media(message).is_empty()
     }
 
     /// Only looks; `unseen` takes them.
     pub fn has_unseen(&self, message: &Message) -> bool {
         let seen = self.seen();
-        media(&self.config, message)
-            .into_iter()
-            .any(|item| {
-                !seen
-                    .keys
-                    .contains(&self.key(message.id, item))
-            })
+        media(message).into_iter().any(|item| {
+            !seen
+                .keys
+                .contains(&self.key(message.id, item))
+        })
     }
 
     /// The update cut down to media not scanned yet, now marked as scanned; None if there is none.
@@ -202,7 +200,7 @@ impl ScamQueue {
         let mut previews = Vec::new();
         {
             let mut seen = self.seen();
-            for item in media(&self.config, &message) {
+            for item in media(&message) {
                 if files.len() + previews.len() == self.config.max_images_per_message {
                     break;
                 }
@@ -236,9 +234,19 @@ impl ScamQueue {
         Some(message)
     }
 
+    /// Media past one job's cap get jobs of their own, since no update may follow to bring them.
+    pub fn enqueue_unseen(&self, app: &Arc<App>, message: &Message) {
+        // All taken before any is queued: a full queue forgets what it drops.
+        let jobs: Vec<Message> =
+            std::iter::from_fn(|| self.unseen(crate::discord::without_reply(message))).collect();
+        for job in jobs {
+            self.enqueue(Arc::clone(app), job, true);
+        }
+    }
+
     fn remember(&self, message: &Message) {
         let mut seen = self.seen();
-        for item in media(&self.config, message)
+        for item in media(message)
             .into_iter()
             .take(self.config.max_images_per_message)
         {
@@ -249,7 +257,7 @@ impl ScamQueue {
     /// So an update can bring back media whose scan was dropped.
     fn forget(&self, message: &Message) {
         let mut seen = self.seen();
-        for item in media(&self.config, message)
+        for item in media(message)
             .into_iter()
             .take(self.config.max_images_per_message)
         {
@@ -486,7 +494,8 @@ fn relay_later(app: &Arc<App>, message: Message) {
     }
 }
 
-pub fn eligible<'a>(config: &ScamConfig, attachments: &'a [Attachment]) -> Vec<&'a Attachment> {
+/// Any size: one too large to download, or AVIF, which we can't decode, is read as Discord's copy.
+pub fn eligible(attachments: &[Attachment]) -> Vec<&Attachment> {
     attachments
         .iter()
         .filter(|a| {
@@ -501,9 +510,9 @@ pub fn eligible<'a>(config: &ScamConfig, attachments: &'a [Attachment]) -> Vec<&
                             | "image/webp"
                             | "image/gif"
                             | "image/bmp"
+                            | "image/avif"
                     )
                 })
-                && a.size <= config.max_upload_bytes
         })
         .collect()
 }
@@ -584,7 +593,7 @@ async fn scan_message(
         relayed = true;
     }
 
-    for item in media(config, &message)
+    for item in media(&message)
         .into_iter()
         .take(config.max_images_per_message)
     {
@@ -733,7 +742,9 @@ async fn scan(
     // `animated` it is only the first frame, which can be a decoy.
     let sources = match item {
         Media::File(file) => [
-            Some((file.url.clone(), file.size, false)),
+            (file.size <= config.max_upload_bytes
+                && file.content_type.as_deref() != Some("image/avif"))
+            .then(|| (file.url.clone(), file.size, false)),
             discord_copy(item, true).map(|url| (url, 0, false)),
             discord_copy(item, false).map(|url| (url, 0, true)),
         ],
@@ -912,7 +923,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn media_past_the_cap_is_left_for_a_later_update() {
+    async fn media_past_the_cap_is_scanned_in_jobs_of_its_own() {
         let app = crate::app::test_app().await;
         let queue = ScamQueue::new(&ScamConfig {
             enabled: true,
@@ -931,16 +942,34 @@ mod tests {
         }))
         .unwrap();
         queue.enqueue(Arc::clone(&app), message.clone(), false);
-        for name in ["b", "c"] {
-            let fresh = queue.unseen(message.clone()).unwrap();
+        queue.enqueue_unseen(&app, &message);
+        let mut rx = queue.rx.lock().unwrap().take().unwrap();
+        for (name, edited) in [("a", false), ("b", true), ("c", true)] {
+            let job = rx.try_recv().unwrap();
+            assert_eq!(job.edited, edited);
             assert_eq!(
-                crate::discord::preview_images(&fresh)
+                crate::discord::preview_images(&job.message)
                     .map(|p| p.url)
+                    .take(1)
                     .collect::<Vec<_>>(),
                 [format!("https://images-ext-1.discordapp.net/external/{name}")]
             );
         }
+        assert!(rx.try_recv().is_err());
         assert!(queue.unseen(message).is_none());
+    }
+
+    #[test]
+    fn large_and_avif_files_are_scanned() {
+        let file = |size: u64, kind: &str| -> Attachment {
+            serde_json::from_value(serde_json::json!({
+                "id": "1", "filename": "a", "size": size, "content_type": kind,
+                "url": "https://cdn.discordapp.com/a", "proxy_url": "https://media.discordapp.net/a"
+            }))
+            .unwrap()
+        };
+        let files = [file(19 << 20, "image/png"), file(1, "image/avif"), file(1, "text/plain")];
+        assert_eq!(eligible(&files), [&files[0], &files[1]]);
     }
 
     #[tokio::test]
@@ -1072,6 +1101,31 @@ mod tests {
                 .unwrap(),
             ["/original.jpg", "/copy.jpg?format=webp&animated=true", "/copy.jpg?format=webp"]
         );
+    }
+
+    #[tokio::test]
+    async fn a_file_we_cannot_read_is_asked_for_as_discords_copy() {
+        let app = crate::app::test_app().await;
+        let missing = "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+        for (size, kind) in [(app.config.scam.max_upload_bytes + 1, "image/png"), (1, "image/avif")]
+        {
+            let (base, server) = serve([missing; 2]).await;
+            let file =
+                Attachment { size, content_type: Some(kind.to_owned()), ..attachment(&base) };
+            let worker = ImageWorker::new("test");
+            assert!(
+                scan(&app, &worker, Media::File(&file))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                tokio::time::timeout(std::time::Duration::from_secs(10), server)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                ["/copy.jpg?format=webp&animated=true", "/copy.jpg?format=webp"]
+            );
+        }
     }
 
     #[tokio::test]

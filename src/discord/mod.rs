@@ -9,6 +9,7 @@ use std::{
     time::Instant,
 };
 
+use serde_json::Value;
 use twilight_model::{
     application::interaction::modal::{ModalInteractionComponent, ModalInteractionData},
     channel::{
@@ -44,10 +45,11 @@ pub fn shown_attachments(message: &Message) -> &[Attachment] {
         .map_or(&[], |s| s.message.attachments.as_slice())
 }
 
-/// Most embeds Discord shows on a message.
-const MAX_PREVIEWS: usize = 10;
-/// A proxy URL carries the original one, which the poster controls.
-const MAX_PREVIEW_URL: usize = 2048;
+/// Discord previews 5 links in a message, with up to 4 images each.
+const MAX_PREVIEWS: usize = 20;
+/// A proxy URL carries the original one, which the poster controls: up to 2048 characters, and three
+/// times that once its query is escaped.
+const MAX_PREVIEW_URL: usize = 8192;
 
 /// One image of a link preview, with its size if Discord gave one.
 #[derive(Clone, Copy, Debug)]
@@ -154,6 +156,113 @@ fn keep_preview_images(embeds: &mut Vec<Embed>) {
     }
     kept.shrink_to_fit();
     *embeds = kept;
+}
+
+/// Newest component type twilight can read.
+const KNOWN_COMPONENTS: u64 = 23;
+
+/// Rewrites a message event before twilight reads it. Link previews and forwards built from
+/// components show images twilight drops, so these become plain preview embeds. Components newer
+/// than twilight can make it refuse the whole event, so they are cut down to their type.
+pub fn readable_components(event: String) -> String {
+    const KEY: &str = "\"components\":";
+    let filled = |event: &str| {
+        event
+            .match_indices(KEY)
+            .any(|(at, _)| !event[at + KEY.len()..].starts_with("[]"))
+    };
+    if !filled(&event) {
+        return event;
+    }
+    let Ok(mut parsed) = serde_json::from_str::<Value>(&event) else {
+        return event;
+    };
+    if !matches!(
+        parsed["t"].as_str(),
+        Some("MESSAGE_CREATE" | "MESSAGE_UPDATE")
+    ) {
+        return event;
+    }
+    let message = &mut parsed["d"];
+    lift_media(message);
+    if let Some(quoted) = message.get_mut("referenced_message") {
+        lift_media(quoted);
+    }
+    if let Some(snapshots) = message
+        .get_mut("message_snapshots")
+        .and_then(Value::as_array_mut)
+    {
+        for snapshot in snapshots {
+            lift_media(&mut snapshot["message"]);
+        }
+    }
+    parsed.to_string()
+}
+
+fn lift_media(message: &mut Value) {
+    let Some(message) = message.as_object_mut() else {
+        return;
+    };
+    let mut media = Vec::new();
+    if let Some(components) = message.get_mut("components") {
+        find_media(components, &mut media);
+        cut_unknown(components);
+    }
+    let Some(embeds) = message
+        .get_mut("embeds")
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    for embed in embeds.iter_mut() {
+        if let Some(components) = embed
+            .as_object_mut()
+            .and_then(|e| e.remove("components"))
+        {
+            find_media(&components, &mut media);
+        }
+    }
+    embeds.append(&mut media);
+}
+
+fn find_media(value: &Value, found: &mut Vec<Value>) {
+    match value {
+        Value::Array(items) => items
+            .iter()
+            .for_each(|item| find_media(item, found)),
+        Value::Object(fields) => match fields.get("proxy_url") {
+            Some(Value::String(proxy_url)) => found.push(serde_json::json!({
+                "type": "image",
+                "thumbnail": {"url": "", "proxy_url": proxy_url,
+                    "width": fields.get("width"), "height": fields.get("height")}
+            })),
+            _ => fields
+                .values()
+                .for_each(|field| find_media(field, found)),
+        },
+        _ => {}
+    }
+}
+
+fn cut_unknown(value: &mut Value) {
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(cut_unknown),
+        Value::Object(fields) => {
+            if fields
+                .get("type")
+                .and_then(Value::as_u64)
+                .is_some_and(|kind| kind > KNOWN_COMPONENTS)
+            {
+                fields.retain(|name, _| name == "type");
+            }
+            for name in ["components", "accessory"] {
+                if let Some(nested) = fields.get_mut(name) {
+                    cut_unknown(nested);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn thumbnail_url(embed: &Embed) -> Option<&str> {
@@ -534,6 +643,7 @@ mod tests {
         };
         let mut embeds = vec![
             image("a.png", proxy("a")),
+            image("l.png", proxy(&"l".repeat(2048))),
             serde_json::json!({"type": "article", "url": "https://evil.example/", "title": "t",
                 "description": "d", "provider": {"name": "p"},
                 "image": {"url": "https://evil.example/big.png", "proxy_url": proxy("big")},
@@ -555,8 +665,8 @@ mod tests {
         }))
         .unwrap();
         slim(&mut message, Id::new(2));
-        let mut expected = vec![proxy("a"), proxy("big"), proxy("og")];
-        expected.extend((0..7).map(|n| proxy(&format!("n{n}"))));
+        let mut expected = vec![proxy("a"), proxy(&"l".repeat(2048)), proxy("big"), proxy("og")];
+        expected.extend((0..16).map(|n| proxy(&format!("n{n}"))));
         assert_eq!(
             preview_images(&message)
                 .map(|p| p.url)
@@ -566,6 +676,83 @@ mod tests {
         assert!(message.embeds.iter().all(|e| {
             e.title.is_none() && e.description.is_none() && e.url.is_none() && e.provider.is_none()
         }));
+    }
+
+    #[test]
+    fn images_inside_components_are_kept_as_previews() {
+        let proxy = |path: &str| format!("https://images-ext-1.discordapp.net/external/{path}");
+        let media = |path: &str| {
+            serde_json::json!({"url": format!("https://evil.example/{path}"),
+                "proxy_url": proxy(path), "width": 640, "height": 480, "content_type": "image/png"})
+        };
+        let gallery = |path: &str| serde_json::json!({"type": 12, "id": 2, "items": [{"media": media(path)}]});
+        let collapsible = serde_json::json!({"type": 24, "id": 3, "items": [
+            {"label": "x", "components": [gallery("hidden")]}]});
+        let menu = serde_json::json!({"type": 25, "id": 4, "items": [{"type": 26, "label": "x"}]});
+        let section = serde_json::json!({"type": 9, "id": 5,
+            "components": [{"type": 10, "content": "t"}], "accessory": menu});
+        let base = |extra: serde_json::Value| {
+            let mut message = serde_json::json!({
+                "id": "10", "channel_id": "20", "guild_id": "30",
+                "author": {"id": "40", "username": "a", "discriminator": "0", "avatar": null},
+                "content": "", "timestamp": "2026-12-24T00:00:00+00:00", "edited_timestamp": null,
+                "tts": false, "mention_everyone": false, "mentions": [], "mention_roles": [],
+                "attachments": [], "embeds": [], "components": [], "pinned": false, "type": 0
+            });
+            for (name, value) in extra.as_object().unwrap() {
+                message[name] = value.clone();
+            }
+            message
+        };
+        let previews = |kind: &str, message: &serde_json::Value| -> Vec<String> {
+            let event = serde_json::json!({"t": kind, "s": 1, "op": 0, "d": message}).to_string();
+            let event = twilight_gateway::parse(
+                readable_components(event),
+                twilight_gateway::EventTypeFlags::all(),
+            )
+            .unwrap()
+            .unwrap();
+            let mut message = match twilight_gateway::Event::from(event) {
+                twilight_gateway::Event::MessageCreate(m) => m.message,
+                twilight_gateway::Event::MessageUpdate(m) => m.0,
+                other => panic!("{other:?}"),
+            };
+            slim(&mut message, Id::new(2));
+            preview_images(&message)
+                .map(|p| {
+                    assert_eq!((p.width, p.height), (Some(640), Some(480)));
+                    p.url.to_owned()
+                })
+                .collect()
+        };
+        let link = base(
+            serde_json::json!({"embeds": [{"type": "components",
+            "url": "https://evil.example/", "components": [{"type": 17, "id": 1,
+                "components": [gallery("card"), collapsible.clone()]}]}]}),
+        );
+        for kind in ["MESSAGE_CREATE", "MESSAGE_UPDATE"] {
+            assert_eq!(
+                previews(kind, &link),
+                [proxy("card"), proxy("hidden")]
+            );
+        }
+        let forward = base(
+            serde_json::json!({"flags": 16384, "message_snapshots": [{"message": {
+            "content": "", "type": 0, "timestamp": "2026-12-23T00:00:00+00:00",
+            "edited_timestamp": null, "flags": 32768, "embeds": [], "attachments": [],
+            "components": [gallery("card"), collapsible.clone(), section.clone()]}}]}),
+        );
+        assert_eq!(
+            previews("MESSAGE_CREATE", &forward),
+            [proxy("card"), proxy("hidden")]
+        );
+        // The post itself must still be read when it answers such a message.
+        let reply = base(
+            serde_json::json!({"type": 19, "embeds": [{"type": "image",
+                "thumbnail": {"url": "", "proxy_url": proxy("own"), "width": 640, "height": 480}}],
+            "referenced_message": base(serde_json::json!({"components": [collapsible, section]}))}),
+        );
+        assert_eq!(previews("MESSAGE_CREATE", &reply), [proxy("own")]);
     }
 
     #[test]

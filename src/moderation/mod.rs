@@ -131,6 +131,9 @@ pub async fn on_message(app: &Arc<App>, message: &Message) -> bool {
             crate::discord::without_reply(message),
             false,
         );
+        app.moderation
+            .scam
+            .enqueue_unseen(app, message);
         return relay_held(app, guild, message);
     }
     false
@@ -257,12 +260,10 @@ pub async fn on_update(app: &Arc<App>, message: Message) {
     {
         return;
     }
-    if scans(app, guild)
-        && let Some(fresh) = app.moderation.scam.unseen(message)
-    {
+    if scans(app, guild) {
         app.moderation
             .scam
-            .enqueue(Arc::clone(app), fresh, true);
+            .enqueue_unseen(app, &message);
     }
 }
 

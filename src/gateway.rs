@@ -4,8 +4,8 @@ use std::{
 };
 
 use twilight_gateway::{
-    CloseFrame, ConfigBuilder, Event, EventTypeFlags, Shard, ShardState, StreamExt as _,
-    error::ReceiveMessageErrorType,
+    CloseFrame, ConfigBuilder, Event, EventTypeFlags, Message, Shard, ShardState, StreamExt as _,
+    error::{ReceiveMessageError, ReceiveMessageErrorType},
 };
 use twilight_model::{
     gateway::payload::incoming::GuildCreate,
@@ -66,7 +66,7 @@ pub async fn run(app: Arc<App>, mut shard: Shard) -> anyhow::Result<()> {
                 close(&app, &mut shard).await;
                 return Ok(());
             }
-            item = shard.next_event(EventTypeFlags::all()) => item,
+            item = next_event(&mut shard) => item,
         };
         let Some(item) = item else {
             app.health.set_gateway(false, None);
@@ -229,6 +229,20 @@ pub async fn run(app: Arc<App>, mut shard: Shard) -> anyhow::Result<()> {
             previous_voice,
             (slot, interaction),
         ));
+    }
+}
+
+/// Twilight's `next_event`, but with message components made readable first.
+async fn next_event(shard: &mut Shard) -> Option<Result<Event, ReceiveMessageError>> {
+    loop {
+        let json = match futures::StreamExt::next(shard).await? {
+            Ok(Message::Close(frame)) => return Some(Ok(Event::GatewayClose(frame))),
+            Ok(Message::Text(json)) => crate::discord::readable_components(json),
+            Err(error) => return Some(Err(error)),
+        };
+        if let Some(event) = twilight_gateway::parse(json, EventTypeFlags::all()).transpose() {
+            return Some(event.map(Into::into));
+        }
     }
 }
 
